@@ -7,6 +7,8 @@
   window.__BM_MARKER_EDITOR_LOADED__ = true;
 
   const PREVIEW_SET_ID = "bm-editor-preview-set";
+  const PREVIEW_MARKER_ID = "bm-ed-preview-marker";
+  const VERTEX_BADGE_OFFSET = 1.15;
   const TOKEN_STORAGE_KEY = "bm_editor_admin_token";
   const SESSION_STORAGE_KEY = "bm_editor_player_session";
   const MAX_TEXT_LENGTH = 128;
@@ -15,7 +17,10 @@
   const usersPage = window.__BM_EDITOR_MODE === "users" || /^\/users(?:\/|$)/.test(url.pathname);
   const adminPage = window.__BM_EDITOR_MODE === "admin" || /^\/admin(?:\/|$)/.test(url.pathname)
     || url.searchParams.has("admin") || url.searchParams.has("token");
-  if (!usersPage && !adminPage) return;
+  if (!usersPage && !adminPage) {
+    hookMarkerPopups();
+    return;
+  }
   const defaultLoginMode = usersPage ? "guest" : "admin";
 
   const urlToken = url.searchParams.get("token")?.trim() || "";
@@ -47,11 +52,13 @@
     label: "Base",
     detail: "",
     points: [], // Array of { x, y, z }
+    holes: [],
     // Shape & Extrude & Line properties
     shapeY: 67,
     shapeMinY: 60,
     shapeMaxY: 95,
     lineColorHex: "#3b82f6",
+    autoLineColor: true,
     lineOpacity: 1.0,
     fillColorHex: "#3b82f6",
     poiColor: "#3b82f6",
@@ -92,7 +99,10 @@
   };
 
   let previewMarkerSet = null;
-  let previewMeshes = [];
+  const previewVertices = [];
+  let vertexGeometry;
+  let vertexMaterial;
+  let pointDrag = null;
   let refreshSequence = 0;
 
   // Utility: hex (#rrggbb) + alpha -> { r, g, b, a }
@@ -115,6 +125,20 @@
     const g = Math.max(0, Math.min(255, c.g || 0)).toString(16).padStart(2, "0");
     const b = Math.max(0, Math.min(255, c.b || 0)).toString(16).padStart(2, "0");
     return `#${r}${g}${b}`;
+  }
+
+  function borderColorFromFill(hex) {
+    const { r, g, b } = hexToRgbaObj(hex);
+    const peak = Math.max(r, g, b);
+    // Darken the brightest channel and reduce the others further to increase saturation.
+    const shade = channel => Math.max(0, Math.round(peak * 0.8 - (peak - channel) * 0.92));
+    return rgbaObjToHex({ r: shade(r), g: shade(g), b: shade(b) });
+  }
+
+  function currentLineColor() {
+    return state.type !== "line" && state.autoLineColor
+      ? borderColorFromFill(state.fillColorHex)
+      : state.lineColorHex;
   }
 
   function roundCoord(n) {
@@ -163,9 +187,11 @@
     state.draftMapId = null;
     state.setCustomEdited = false;
     state.points = [];
+    state.holes = [];
     state.label = state.role === "guest" ? "" : "Base";
     state.detail = "";
     state.lineColorHex = state.defaultColor;
+    state.autoLineColor = true;
     state.fillColorHex = state.defaultColor;
     state.poiColor = state.defaultColor;
     state.lineOpacity = 1;
@@ -252,7 +278,7 @@
         newTab: false,
         depthTest: !!state.depthTest,
         lineWidth: Math.max(1, Math.round(Number(state.lineWidth) || 2)),
-        lineColor: hexToRgbaObj(state.lineColorHex, state.lineOpacity),
+        lineColor: hexToRgbaObj(currentLineColor(), state.lineOpacity),
         line: linePts,
         minDistance,
         maxDistance,
@@ -279,9 +305,9 @@
         newTab: false,
         depthTest: !!state.depthTest,
         lineWidth: Math.max(1, Math.round(Number(state.lineWidth) || 2)),
-        lineColor: hexToRgbaObj(state.lineColorHex, state.lineOpacity),
+        lineColor: hexToRgbaObj(currentLineColor(), state.lineOpacity),
         fillColor: hexToRgbaObj(state.fillColorHex, state.fillOpacity),
-        holes: [],
+        holes: state.holes,
         shapeMinY: minY,
         shapeMaxY: maxY,
         shape: shapePts,
@@ -304,9 +330,9 @@
       newTab: false,
       depthTest: !!state.depthTest,
       lineWidth: Math.max(1, Math.round(Number(state.lineWidth) || 2)),
-      lineColor: hexToRgbaObj(state.lineColorHex, state.lineOpacity),
+      lineColor: hexToRgbaObj(currentLineColor(), state.lineOpacity),
       fillColor: hexToRgbaObj(state.fillColorHex, state.fillOpacity),
-      holes: [],
+      holes: state.holes,
       shapeY,
       shape: shapePts,
       minDistance,
@@ -390,124 +416,198 @@
     }, 3600);
   }
 
-  /**
-   * Ensures our live 3D preview MarkerSet exists inside window.bluemap.mapViewer.markers
-   * and updates the 3D scene immediately whenever points or style settings change.
-   */
   function update3DPreview() {
-    const bm = window.bluemap;
+    const viewer = window.bluemap?.mapViewer;
     const BM = window.BlueMap;
-    if (!bm || !bm.mapViewer || !bm.mapViewer.markers || !BM) return;
+    if (!viewer?.markers || !BM) return;
 
-    if (!previewMarkerSet || !bm.mapViewer.markers.markerSets.has(PREVIEW_SET_ID)) {
+    const visible = state.role && state.panelOpen && state.activeTab === "create"
+      && state.draftMapId === getActiveMapId();
+    if (pointDrag && (!visible || state.type !== pointDrag.type
+        || state.points[pointDrag.index] !== pointDrag.point)) {
+      stopPointDrag(true);
+    }
+
+    if (previewMarkerSet !== viewer.markers.markerSets.get(PREVIEW_SET_ID) || !previewMarkerSet) {
       previewMarkerSet = new BM.MarkerSet(PREVIEW_SET_ID);
       previewMarkerSet.data.label = "Editor Preview";
       previewMarkerSet.data.toggleable = false;
-      bm.mapViewer.markers.add(previewMarkerSet);
+      viewer.markers.add(previewMarkerSet);
+      previewVertices.length = 0;
     }
 
-    // Remove previous custom 3D vertex cubes
-    for (const mesh of previewMeshes) {
-      previewMarkerSet.remove(mesh);
-      if (mesh.geometry) mesh.geometry.dispose();
-      if (mesh.material) mesh.material.dispose();
+    const count = visible ? state.points.length : 0;
+    while (previewVertices.length > count) {
+      const { badge, cube } = previewVertices.pop();
+      previewMarkerSet.remove(badge, cube);
     }
-    previewMeshes = [];
-    previewMarkerSet.clear();
+    for (let index = 0; index < count; index++) {
+      if (!previewVertices[index]) previewVertices[index] = createPreviewVertex(BM, viewer, index);
+      positionPreviewVertex(index);
+    }
+    updatePreviewMarker(count);
+    viewer.redraw();
+  }
 
-    if (!state.role || !state.panelOpen || state.activeTab !== "create" || state.points.length === 0
-        || state.draftMapId !== getActiveMapId()) {
-      bm.mapViewer.redraw();
+  function createPreviewVertex(BM, viewer, index) {
+    const badge = new BM.HtmlMarker(`bm-ed-vtx-${index + 1}`);
+    badge.updateFromData({
+      type: "html",
+      html: `<div class="bm-editor-vertex-badge" title="Drag point ${index + 1}">${index + 1}</div>`,
+      classes: [],
+      listed: false
+    });
+    badge.elementObject.disableDepthTest = true;
+    const handle = badge.element.firstElementChild;
+    bindPointHandle(handle, viewer, BM.Three, index);
+
+    const Three = BM.Three;
+    vertexGeometry ??= new Three.BoxGeometry(1.03, 1.03, 1.03);
+    vertexMaterial ??= new Three.MeshBasicMaterial({
+      color: 0x22c55e, opacity: 0.55, transparent: true, depthTest: false
+    });
+    const cube = new Three.Mesh(vertexGeometry, vertexMaterial);
+    cube.onClick = () => false;
+    previewMarkerSet.add(cube, badge);
+    return { badge, cube };
+  }
+
+  function positionPreviewVertex(index) {
+    const point = state.points[index];
+    const { badge, cube } = previewVertices[index];
+    const y = state.type === "shape" ? Number(state.shapeY) || 67
+      : state.type === "extrude" ? Number(state.shapeMaxY) || 95
+      : point.y;
+    badge.position.set(point.x, y + VERTEX_BADGE_OFFSET, point.z);
+    cube.position.set(Math.floor(point.x) + 0.5, Math.floor(y) + 0.5, Math.floor(point.z) + 0.5);
+  }
+
+  function updatePreviewMarker(count) {
+    const previous = previewMarkerSet.markers.get(PREVIEW_MARKER_ID);
+    const minimum = state.type === "poi" ? 1 : 2;
+    if (count < minimum) {
+      if (previous) previewMarkerSet.remove(previous);
       return;
     }
 
-    const Three = BM.Three;
-    const pts = state.points;
+    let data = buildMarkerObject();
+    if (count === 2 && (data.type === "shape" || data.type === "extrude")) {
+      const y = (data.shapeMaxY ?? data.shapeY) + 0.05;
+      data = {
+        ...data,
+        type: "line",
+        line: data.shape.map(point => ({ ...point, y })),
+        lineWidth: Math.max(2, data.lineWidth),
+        depthTest: false
+      };
+    }
+    const geometry = (previous?.border || previous?.line)?.geometry;
+    previewMarkerSet.updateMarkerFromData(PREVIEW_MARKER_ID, { ...data, listed: false });
+    const marker = previewMarkerSet.markers.get(PREVIEW_MARKER_ID);
+    // BlueMap replaces line geometries without disposing them when points change.
+    if (marker === previous && geometry !== (marker.border || marker.line)?.geometry) geometry?.dispose();
+    marker.onClick = () => false;
+  }
 
-    // 1. Render glowing 3D block highlight & floating vertex index badge for each picked point
-    pts.forEach((pt, index) => {
-      if (Three && Three.BoxGeometry && Three.MeshBasicMaterial && Three.Mesh) {
-        const bx = Math.floor(pt.x);
-        const by = Math.floor(pt.y ?? state.shapeY ?? 67);
-        const bz = Math.floor(pt.z);
-        const geom = new Three.BoxGeometry(1.03, 1.03, 1.03).translate(bx + 0.5, by + 0.5, bz + 0.5);
-        const mat = new Three.MeshBasicMaterial({
-          color: 0x22c55e,
-          opacity: 0.55,
-          transparent: true,
-          depthTest: false
-        });
-        const cube = new Three.Mesh(geom, mat);
-        cube.onClick = () => false;
-        previewMarkerSet.add(cube);
-        previewMeshes.push(cube);
-      }
+  function bindPointHandle(handle, viewer, Three, index) {
+    // BlueMap also uses mouse and touch events for camera controls and map clicks.
+    for (const type of ["mousedown", "touchstart", "click", "dblclick"]) {
+      handle.addEventListener(type, event => event.stopPropagation());
+    }
+    handle.addEventListener("pointerdown", event => {
+      event.stopPropagation();
+      if (event.button !== 0 || !event.isPrimary || state.saving || pointDrag) return;
+      event.preventDefault();
 
-      const badge = new BM.HtmlMarker(`bm-ed-vtx-${index + 1}`);
-      badge.updateFromData({
-        type: "html",
-        label: `Point #${index + 1}`,
-        position: { x: pt.x, y: (pt.y ?? state.shapeY ?? 67) + 1.15, z: pt.z },
-        html: `<div class="bm-editor-vertex-badge">${index + 1}</div>`,
-        anchor: { x: 0, y: 0 },
-        classes: [],
-        listed: false,
-        minDistance: 0,
-        maxDistance: 10000000
-      });
-      badge.onClick = () => false;
-      previewMarkerSet.add(badge);
+      const point = state.points[index];
+      const raycaster = new Three.Raycaster();
+      const plane = new Three.Plane(new Three.Vector3(0, 1, 0), -previewVertices[index].badge.position.y);
+      const screen = new Three.Vector2();
+      const project = (event, target) => {
+        const bounds = viewer.rootElement.getBoundingClientRect();
+        const x = (event.clientX - bounds.left) / bounds.width;
+        const y = (event.clientY - bounds.top) / bounds.height;
+        if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+        viewer.camera.updateMatrixWorld();
+        raycaster.setFromCamera(screen.set(2 * x - 1, 1 - 2 * y), viewer.camera);
+        return raycaster.ray.intersectPlane(plane, target);
+      };
+      const origin = project(event, new Three.Vector3());
+      if (!origin) return;
+
+      handle.setPointerCapture(event.pointerId);
+      handle.classList.add("is-dragging");
+      pointDrag = {
+        handle, viewer, index, point, type: state.type, pointerId: event.pointerId,
+        project, origin, hit: new Three.Vector3(), x: point.x, z: point.z,
+        clientX: event.clientX, clientY: event.clientY, moved: false, frame: 0, event: null
+      };
     });
 
-    // 2. Render live marker preview based on type & point count
-    if (state.type === "poi") {
-      const poiPreview = new BM.PoiMarker("bm-ed-preview-poi");
-      poiPreview.updateFromData({ ...buildMarkerObject(), listed: false });
-      poiPreview.onClick = () => false;
-      previewMarkerSet.add(poiPreview);
-    } else if (state.type === "line" && pts.length >= 2) {
-      const linePreview = new BM.LineMarker("bm-ed-preview-line");
-      linePreview.updateFromData({ ...buildMarkerObject(), listed: false });
-      linePreview.onClick = () => false;
-      previewMarkerSet.add(linePreview);
-    } else if (state.type === "shape" || state.type === "extrude") {
-      if (pts.length === 2) {
-        // With 2 points picked: draw a live connecting line between Point #1 and Point #2
-        const yLevel = state.type === "extrude"
-          ? Number(state.shapeMaxY) || (pts[0].y + 1)
-          : Number(state.shapeY) || pts[0].y || 67;
-        const linePreview = new BM.LineMarker("bm-ed-preview-edge");
-        linePreview.updateFromData({
-          type: "line",
-          label: state.label || "Preview",
-          detail: state.detail || state.label || "Preview",
-          position: calculateCenterPosition(pts, yLevel),
-          line: [
-            { x: pts[0].x, y: yLevel + 0.05, z: pts[0].z },
-            { x: pts[1].x, y: yLevel + 0.05, z: pts[1].z }
-          ],
-          lineWidth: Math.max(2, Number(state.lineWidth) || 2),
-          lineColor: hexToRgbaObj(state.lineColorHex, state.lineOpacity),
-          depthTest: false,
-          listed: false,
-          minDistance: 0,
-          maxDistance: 10000000
+    handle.addEventListener("pointermove", event => {
+      const drag = pointDrag;
+      if (drag?.pointerId !== event.pointerId) return;
+      event.stopPropagation();
+      drag.event = event;
+      if (!drag.frame) {
+        drag.frame = requestAnimationFrame(() => {
+          drag.frame = 0;
+          updateDraggedPoint(drag, drag.event);
         });
-        linePreview.onClick = () => false;
-        previewMarkerSet.add(linePreview);
-      } else if (pts.length >= 3) {
-        // With 3+ points picked: render the actual ShapeMarker or ExtrudeMarker directly!
-        const markerData = buildMarkerObject();
-        const shapePreview = state.type === "extrude"
-          ? new BM.ExtrudeMarker("bm-ed-preview-extrude")
-          : new BM.ShapeMarker("bm-ed-preview-shape");
-        shapePreview.updateFromData({ ...markerData, listed: false });
-        shapePreview.onClick = () => false;
-        previewMarkerSet.add(shapePreview);
       }
-    }
+    });
 
-    bm.mapViewer.redraw();
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      handle.addEventListener(type, event => {
+        const drag = pointDrag;
+        if (drag?.pointerId !== event.pointerId) return;
+        event.stopPropagation();
+        const cancelled = event.type !== "pointerup";
+        if (!cancelled) updateDraggedPoint(drag, event);
+        stopPointDrag(cancelled);
+        if (cancelled && drag.moved) {
+          update3DPreview();
+          syncPointInputs(drag.index);
+        }
+      });
+    }
+  }
+
+  function updateDraggedPoint(drag, event) {
+    if (!drag.moved && Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) < 3) return;
+    const hit = drag.project(event, drag.hit);
+    if (!hit) return;
+
+    drag.moved = true;
+    const offset = state.snapCenter ? 0.5 : 0;
+    const x = Math.floor(drag.x + (hit.x - drag.origin.x)) + offset;
+    const z = Math.floor(drag.z + (hit.z - drag.origin.z)) + offset;
+    if (x === drag.point.x && z === drag.point.z) return;
+    drag.point.x = x;
+    drag.point.z = z;
+    positionPreviewVertex(drag.index);
+    updatePreviewMarker(state.points.length);
+    syncPointInputs(drag.index);
+    drag.viewer.redraw();
+  }
+
+  function syncPointInputs(index) {
+    const row = document.querySelector(`#bm-editor-left-panel [data-pt-index="${index}"]`);
+    if (!row) return;
+    row.querySelector(".bm-ed-pt-x").value = state.points[index].x;
+    row.querySelector(".bm-ed-pt-z").value = state.points[index].z;
+  }
+
+  function stopPointDrag(cancelled) {
+    const drag = pointDrag;
+    pointDrag = null;
+    cancelAnimationFrame(drag.frame);
+    if (cancelled) {
+      drag.point.x = drag.x;
+      drag.point.z = drag.z;
+    }
+    drag.handle.classList.remove("is-dragging");
+    if (drag.handle.hasPointerCapture(drag.pointerId)) drag.handle.releasePointerCapture(drag.pointerId);
   }
 
   function authHeaders() {
@@ -664,7 +764,7 @@
   }
 
   async function submitMarkerToServer() {
-    if (!state.role || state.saving) return;
+    if (!state.role || state.saving || pointDrag) return;
     const mapId = getActiveMapId();
     if (state.draftMapId && state.draftMapId !== mapId) {
       showToast("Return to the draft's map or start a new marker.", "error");
@@ -683,7 +783,7 @@
     const marker = buildMarkerObject();
     const payload = {
       mapId, setId: state.setId, marker,
-      color: state.type === "poi" ? state.poiColor : state.lineColorHex
+      color: state.type === "poi" ? state.poiColor : state.type === "line" ? state.lineColorHex : state.fillColorHex
     };
     if (state.role === "admin" && state.setLabel.trim()) payload.setLabel = state.setLabel.trim();
     if (state.editing) {
@@ -1084,18 +1184,23 @@
         `
         : "";
 
+      const strokeLabel = state.type === "line" ? "Line" : "Border";
       typeSpecificHtml = `
         <div class="bm-ed-section">
           <div class="bm-ed-section-title"><span>Style & Elevation</span></div>
           ${heightInputsHtml}
+          ${fillRowHtml}
           <div class="bm-ed-field">
-            <label>Line Color & Opacity (${Math.round(state.lineOpacity * 100)}%)</label>
+            <label>${strokeLabel} Color & Opacity (${Math.round(state.lineOpacity * 100)}%)</label>
             <div class="bm-ed-color-row">
-              <input id="bm-ed-line-color" type="color" value="${state.lineColorHex}">
+              <input id="bm-ed-line-color" type="color" aria-label="${strokeLabel} color" value="${currentLineColor()}">
               <input id="bm-ed-line-opacity" type="range" min="0" max="1" step="0.05" value="${state.lineOpacity}">
             </div>
+            ${state.type !== "line" ? `<label class="bm-ed-checkbox-label">
+              <input id="bm-ed-auto-line-color" type="checkbox" ${state.autoLineColor ? "checked" : ""}>
+              <span>Match border to fill</span>
+            </label>` : ""}
           </div>
-          ${fillRowHtml}
           <div class="bm-ed-checkbox-row">
             <label class="bm-ed-checkbox-label">
               <input id="bm-ed-depth-test" type="checkbox" ${state.depthTest ? "checked" : ""}>
@@ -1231,6 +1336,7 @@
               <span>+0.5</span>
             </label>
           </div>
+          ${state.points.length ? '<div class="bm-ed-point-hint">Drag the numbered points on the map to move them.</div>' : ""}
           <div class="bm-ed-points-list">${pointsHtml}</div>
           <div class="bm-ed-btn-row">
             <button type="button" id="bm-ed-undo-pt-btn" class="bm-ed-btn-secondary">↩ Undo Last</button>
@@ -1420,10 +1526,21 @@
       update3DPreview();
       updateJsonPreviewBox();
     });
-    panel.querySelector("#bm-ed-line-color")?.addEventListener("input", e => {
+    const lineColorInput = panel.querySelector("#bm-ed-line-color");
+    const autoLineColorInput = panel.querySelector("#bm-ed-auto-line-color");
+    lineColorInput?.addEventListener("input", e => {
       state.lineColorHex = e.target.value;
+      if (autoLineColorInput) {
+        state.autoLineColor = false;
+        autoLineColorInput.checked = false;
+      }
       update3DPreview();
-      updateJsonPreviewBox();
+    });
+    autoLineColorInput?.addEventListener("change", e => {
+      state.lineColorHex = lineColorInput.value;
+      state.autoLineColor = e.target.checked;
+      lineColorInput.value = currentLineColor();
+      update3DPreview();
     });
     panel.querySelector("#bm-ed-line-opacity")?.addEventListener("input", e => {
       state.lineOpacity = Number(e.target.value);
@@ -1432,8 +1549,8 @@
     });
     panel.querySelector("#bm-ed-fill-color")?.addEventListener("input", e => {
       state.fillColorHex = e.target.value;
+      if (lineColorInput) lineColorInput.value = currentLineColor();
       update3DPreview();
-      updateJsonPreviewBox();
     });
     panel.querySelector("#bm-ed-fill-opacity")?.addEventListener("input", e => {
       state.fillOpacity = Number(e.target.value);
@@ -1542,7 +1659,7 @@
         state.pendingCreate = null;
         state.type = mObj.type || "shape";
         state.label = mObj.label || mId;
-        state.detail = mObj.detail || "";
+        state.detail = mObj.claim ? "" : mObj.detail || "";
         state.poiColor = mObj.claim?.color || state.defaultColor;
         state.depthTest = !!mObj.depthTest;
         state.lineWidth = mObj.lineWidth ?? 2;
@@ -1561,6 +1678,8 @@
           state.fillColorHex = rgbaObjToHex(mObj.fillColor);
           state.fillOpacity = mObj.fillColor.a ?? 0.35;
         }
+        state.autoLineColor = !mObj.lineColor || state.lineColorHex === borderColorFromFill(state.fillColorHex);
+        state.holes = Array.isArray(mObj.holes) ? mObj.holes : [];
 
         if (mObj.type === "poi") {
           state.icon = mObj.icon || "spawn.png";
@@ -1598,6 +1717,83 @@
       .replace(/"/g, "&quot;");
   }
 
+  function polygonArea(points) {
+    if (!Array.isArray(points) || points.length < 3) return 0;
+    const origin = points[0];
+    let previous = points[1];
+    let twiceArea = 0;
+    // Measure relative to the first point to keep far-away coordinates precise.
+    for (let i = 2; i < points.length; i++) {
+      const current = points[i];
+      twiceArea += (previous.x - origin.x) * (current.z - origin.z)
+        - (current.x - origin.x) * (previous.z - origin.z);
+      previous = current;
+    }
+    return Math.abs(twiceArea) / 2;
+  }
+
+  function appendPopupRow(popup, label, value) {
+    const row = document.createElement("div");
+    row.className = "bm-editor-popup-row";
+    const title = document.createElement("strong");
+    title.textContent = label;
+    row.append(title, ` ${value}`);
+    popup.appendChild(row);
+    return row;
+  }
+
+  function hookMarkerPopups() {
+    const BM = window.BlueMap;
+    if (!BM) {
+      setTimeout(hookMarkerPopups, 250);
+      return;
+    }
+
+    const areaFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+    if (BM.ObjectMarker) {
+      const onClick = BM.ObjectMarker.prototype.onClick;
+      BM.ObjectMarker.prototype.onClick = function (event) {
+        const childCount = this.children.length;
+        const handled = onClick.call(this, event);
+        if (handled && (this.data.type === "shape" || this.data.type === "extrude")) {
+          const data = this._markerData;
+          if (!Array.isArray(data?.shape)) return handled;
+          let area = polygonArea(data.shape);
+          if (Array.isArray(data.holes)) {
+            for (const hole of data.holes) area -= polygonArea(hole);
+          }
+
+          let popup = this.children[childCount];
+          if (!popup && BM.LabelPopup) {
+            // BlueMap only creates a popup for markers that have a label or description.
+            popup = new BM.LabelPopup("");
+            const hit = event.intersection;
+            if (hit) popup.position.copy(hit.pointOnLine || hit.point).sub(this.position);
+            this.add(popup);
+            popup.open();
+          }
+          const content = popup?.element?.querySelector(".bm-marker-labelpopup");
+          if (content) appendPopupRow(content, "Area:", `≈ ${areaFormat.format(Math.max(0, area))} blocks²`);
+        }
+        return handled;
+      };
+    }
+
+    if (BM.PoiMarker) {
+      const onClick = BM.PoiMarker.prototype.onClick;
+      BM.PoiMarker.prototype.onClick = function (event) {
+        const handled = onClick.call(this, event);
+        if (handled && this.highlight && this.labelElement) {
+          this.labelElement.querySelector(".bm-editor-poi-coordinates")?.remove();
+          const { x, y, z } = this.position;
+          appendPopupRow(this.labelElement, "Coordinates:", `X ${Math.floor(x)} · Y ${Math.floor(y)} · Z ${Math.floor(z)}`)
+            .classList.add("bm-editor-poi-coordinates");
+        }
+        return handled;
+      };
+    }
+  }
+
   /**
    * Global keyboard shield: prevents BlueMap's window keydown/keyup listeners (WASD/Space/Shift/etc.)
    * from calling e.preventDefault() or moving the camera whenever an input/textarea/select is focused.
@@ -1630,6 +1826,8 @@
       setTimeout(hookBlueMap, 250);
       return;
     }
+
+    hookMarkerPopups();
 
     // 1. Preserve our preview MarkerSet during NormalMarkerManager auto-updates
     if (BM.NormalMarkerManager && !BM.NormalMarkerManager.__bmEditorPatched) {

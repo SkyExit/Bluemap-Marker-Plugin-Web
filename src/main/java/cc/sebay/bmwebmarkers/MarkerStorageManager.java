@@ -59,7 +59,7 @@ public class MarkerStorageManager {
     private static final DateTimeFormatter SERVER_TIME = DateTimeFormatter
             .ofPattern("uuuu-MM-dd HH:mm:ss.SSS xxx", Locale.ROOT);
     private static final DateTimeFormatter DISPLAY_TIME = DateTimeFormatter
-            .ofPattern("dd.MM.uuuu HH:mm:ss '(UTC'xxx')'", Locale.ROOT);
+            .ofPattern("dd.MM.uuuu '·' HH:mm", Locale.ROOT);
     private static final long DEFAULT_MAX_REGION_AREA = 1_000_000;
     private static final int MAX_TEXT_LENGTH = 128;
     private static final String DEFAULT_COLOR = "#3b82f6";
@@ -478,8 +478,11 @@ public class MarkerStorageManager {
         } catch (DateTimeParseException ignored) {
             // Keep the original value if it uses an unknown timestamp format.
         }
-        return "Name: &quot;" + escapeHtml(claim.name()) + "&quot;<br>User: "
-                + escapeHtml(claim.username()) + "<br>Created: " + escapeHtml(created);
+        return popupRow("Name:", claim.name()) + popupRow("User:", claim.username()) + popupRow("Created:", created);
+    }
+
+    private static String popupRow(String label, String value) {
+        return "<div class=\"bm-editor-popup-row\"><strong>" + label + "</strong> " + escapeHtml(value) + "</div>";
     }
 
     private static JsonObject rgba(String hex, double alpha) {
