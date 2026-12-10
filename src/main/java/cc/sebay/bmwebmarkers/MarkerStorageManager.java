@@ -41,6 +41,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -725,8 +726,8 @@ public class MarkerStorageManager {
         try {
             RoutingRequestHandler routing = bmPlugin.getWebRequestHandler();
             if (routing == null) return;
-            for (RoutingRequestHandler.Route route : routing.getRoutes()) {
-                if (route.getHandler() instanceof MapRequestHandler mapHandler) {
+            for (Object handler : registeredHandlers(routing)) {
+                if (handler instanceof MapRequestHandler mapHandler) {
                     Field broadcasterField = MapRequestHandler.class.getDeclaredField("markerDataBroadcaster");
                     broadcasterField.setAccessible(true);
                     Object broadcaster = broadcasterField.get(mapHandler);
@@ -741,8 +742,32 @@ public class MarkerStorageManager {
                     }
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
+    }
+
+    private static List<Object> registeredHandlers(RoutingRequestHandler routing) {
+        List<Object> handlers = new ArrayList<>();
+        try {
+            // BlueMap 5.31+: handlers live in mounts / routes maps.
+            Field mountsField = RoutingRequestHandler.class.getDeclaredField("mounts");
+            mountsField.setAccessible(true);
+            if (mountsField.get(routing) instanceof Map<?, ?> mounts) {
+                handlers.addAll(mounts.values());
+            }
+            return handlers;
+        } catch (NoSuchFieldException ignored) {
+        } catch (Throwable ignored) {
+            return handlers;
+        }
+        try {
+            // BlueMap 5.29–5.30: handlers live in getRoutes().
+            for (RoutingRequestHandler.Route route : routing.getRoutes()) {
+                handlers.add(route.getHandler());
+            }
+        } catch (Throwable ignored) {
+        }
+        return handlers;
     }
 
 }

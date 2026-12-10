@@ -11,11 +11,14 @@ import de.bluecolored.bluemap.common.api.BlueMapAPIImpl;
 import de.bluecolored.bluemap.common.plugin.Plugin;
 import de.bluecolored.bluemap.common.web.RoutingRequestHandler;
 import de.bluecolored.bluemap.common.web.http.HttpRequest;
+import de.bluecolored.bluemap.common.web.http.HttpRequestHandler;
 import de.bluecolored.bluemap.common.web.http.HttpResponse;
 import de.bluecolored.bluemap.common.web.http.HttpStatusCode;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Method;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -24,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
+import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -39,7 +43,7 @@ public class BlueMapHttpInjector {
     private static final Pattern API_ROUTE_PATTERN = Pattern.compile("^api/bm-editor(?:/.*)?$");
     private static final Pattern ADMIN_ROUTE_PATTERN = Pattern.compile("^admin(?:/.*)?$");
     private static final Pattern USERS_ROUTE_PATTERN = Pattern.compile("^users(?:/.*)?$");
-    private static final Pattern POI_ICON_PATTERN = Pattern.compile("^api/bm-editor/poi-icon/([0-9a-f]{6})\\.svg$");
+    private static final Pattern POI_ICON_PATTERN = Pattern.compile("^poi-icon/([0-9a-f]{6})\\.svg$");
 
     private final BlueMapWebMarkersPlugin plugin;
     private final MarkerStorageManager storageManager;
@@ -74,22 +78,38 @@ public class BlueMapHttpInjector {
             if (api instanceof BlueMapAPIImpl apiImpl) {
                 Plugin bmPlugin = apiImpl.plugin();
                 if (bmPlugin != null && bmPlugin.getWebRequestHandler() != null) {
-                    RoutingRequestHandler routing = bmPlugin.getWebRequestHandler();
-                    // Remove any old routes from previous reload of our plugin
-                    routing.getRoutes().removeIf(r -> {
-                        String p = r.getRoutePattern().pattern();
-                        return p.equals(API_ROUTE_PATTERN.pattern()) || p.equals(ADMIN_ROUTE_PATTERN.pattern())
-                                || p.equals(USERS_ROUTE_PATTERN.pattern());
-                    });
-                    routing.register(ADMIN_ROUTE_PATTERN, "$0", req -> handleEditorPageRequest(api, "admin"));
-                    routing.register(USERS_ROUTE_PATTERN, "$0", req -> handleEditorPageRequest(api, "users"));
-                    routing.register(API_ROUTE_PATTERN, "$0", req -> handleHttpRequest(api, req));
+                    registerRoutes(api, bmPlugin.getWebRequestHandler());
                     plugin.getLogger().info("Registered /admin, /users and /api/bm-editor/* on BlueMap webserver.");
                 }
             }
-        } catch (Exception e) {
-            plugin.getLogger().severe("Failed to attach BlueMapWebMarkers HTTP injector: " + e.getMessage());
+        } catch (Throwable t) {
+            plugin.getLogger().log(Level.SEVERE, "Failed to attach BlueMapWebMarkers HTTP injector: " + t.getMessage(), t);
         }
+    }
+
+    private void registerRoutes(BlueMapAPI api, RoutingRequestHandler routing) throws ReflectiveOperationException {
+        try {
+            // BlueMap 5.31+: RoutingRequestHandler replaced register()/getRoutes() with route()/mount().
+            Method mount = RoutingRequestHandler.class.getMethod("mount", String.class, HttpRequestHandler.class);
+            mount.invoke(routing, "/admin", (HttpRequestHandler) req -> handleEditorPageRequest(api, "admin"));
+            mount.invoke(routing, "/users", (HttpRequestHandler) req -> handleEditorPageRequest(api, "users"));
+            mount.invoke(routing, "/api/bm-editor", (HttpRequestHandler) req -> handleHttpRequest(api, req));
+            return;
+        } catch (NoSuchMethodException ignored) {
+            // Fall back to BlueMap 5.29–5.30 RoutingRequestHandler API.
+        }
+        registerLegacyRoutes(api, routing);
+    }
+
+    private void registerLegacyRoutes(BlueMapAPI api, RoutingRequestHandler routing) {
+        routing.getRoutes().removeIf(r -> {
+            String p = r.getRoutePattern().pattern();
+            return p.equals(API_ROUTE_PATTERN.pattern()) || p.equals(ADMIN_ROUTE_PATTERN.pattern())
+                    || p.equals(USERS_ROUTE_PATTERN.pattern());
+        });
+        routing.register(ADMIN_ROUTE_PATTERN, "$0", req -> handleEditorPageRequest(api, "admin"));
+        routing.register(USERS_ROUTE_PATTERN, "$0", req -> handleEditorPageRequest(api, "users"));
+        routing.register(API_ROUTE_PATTERN, "$0", req -> handleHttpRequest(api, req));
     }
 
     private void extractAsset(String resourcePath, Path targetPath) throws IOException {
@@ -203,14 +223,14 @@ public class BlueMapHttpInjector {
             return error(HttpStatusCode.SERVICE_UNAVAILABLE, "editor_unavailable", "The marker editor is unavailable.");
         }
         String method = req.getMethod();
-        String path = req.getPath().replaceFirst("^/", "");
+        String path = req.getPath().replaceFirst("^/", "").replaceFirst("^api/bm-editor/", "");
         try {
             if ("GET".equals(method)) {
-                if (path.equals("api/bm-editor/status")) return handleStatus(api);
-                if (path.equals("api/bm-editor/session")) return success(identity(access.authenticate(req)));
+                if (path.equals("status")) return handleStatus(api);
+                if (path.equals("session")) return success(identity(access.authenticate(req)));
                 var pin = POI_ICON_PATTERN.matcher(path);
                 if (pin.matches()) return handlePoiIcon(pin.group(1));
-                if (path.equals("api/bm-editor/claims")) {
+                if (path.equals("claims")) {
                     EditorAccess.Identity actor = access.authenticate(req);
                     String mapId = requestMap(req);
                     JsonObject result = new JsonObject();
@@ -218,28 +238,28 @@ public class BlueMapHttpInjector {
                     result.add("sets", storageManager.listMarkers(api, actor, mapId));
                     return success(result);
                 }
-                if (path.equals("api/bm-editor/markers")) {
+                if (path.equals("markers")) {
                     requireAdmin(access.authenticate(req));
                     return jsonResponse(HttpStatusCode.OK, storageManager.exportMarkers(api, requestMap(req)));
                 }
             } else if ("POST".equals(method)) {
                 switch (path) {
-                    case "api/bm-editor/verify":
+                    case "verify":
                         if (!access.verifyAdmin(req)) {
                             return error(HttpStatusCode.UNAUTHORIZED, "invalid_token", "Invalid admin token.");
                         }
                         return success(identity(access.authenticate(req)));
-                    case "api/bm-editor/login":
+                    case "login":
                         EditorAccess.Login login = access.login(requiredString(readPayload(req), "username"));
                         JsonObject session = identity(login.identity());
                         session.addProperty("session", login.session());
                         return success(session);
-                    case "api/bm-editor/logout":
+                    case "logout":
                         access.logout(req);
                         return success(new JsonObject());
-                    case "api/bm-editor/upsert":
+                    case "upsert":
                         return handleUpsertMarker(api, req);
-                    case "api/bm-editor/delete":
+                    case "delete":
                         return handleDeleteMarker(api, req);
                     default:
                         break;
@@ -372,7 +392,7 @@ public class BlueMapHttpInjector {
     }
 
     private static JsonObject readPayload(HttpRequest req) {
-        byte[] body = req.getBody();
+        byte[] body = readRequestBody(req);
         // On BlueMap 5.29 the HTTP header reader can buffer the body before it is read.
         // The studio sends its JSON in a header with an empty POST body on that server.
         if (body == null || body.length == 0) {
@@ -383,6 +403,17 @@ public class BlueMapHttpInjector {
         JsonElement json = JsonParser.parseString(new String(body, StandardCharsets.UTF_8));
         if (!json.isJsonObject()) throw new IllegalArgumentException("Expected a JSON object.");
         return json.getAsJsonObject();
+    }
+
+    private static byte[] readRequestBody(HttpRequest req) {
+        try {
+            // BlueMap 5.29 returns byte[], BlueMap 5.31+ returns InputStream.
+            Object body = HttpRequest.class.getMethod("getBody").invoke(req);
+            if (body instanceof byte[] bytes) return bytes;
+            if (body instanceof InputStream in) return in.readAllBytes();
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     private static boolean isLegacy(JsonObject payload) {
@@ -421,8 +452,22 @@ public class BlueMapHttpInjector {
     }
 
     private String requestMap(HttpRequest req) {
-        String map = req.getQueryParam("map");
+        String map = queryParam(req, "map");
         return map == null || map.isBlank() ? defaultMap() : map;
+    }
+
+    private static String queryParam(HttpRequest req, String key) {
+        String raw = req.getRawQueryString();
+        if (raw == null || raw.isBlank()) return null;
+        for (String pair : raw.split("&")) {
+            if (pair.isEmpty()) continue;
+            int eq = pair.indexOf('=');
+            String k = URLDecoder.decode(eq >= 0 ? pair.substring(0, eq) : pair, StandardCharsets.UTF_8);
+            if (key.equals(k)) {
+                return eq >= 0 ? URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8) : "";
+            }
+        }
+        return null;
     }
 
     private HttpResponse success(JsonObject json) {

@@ -9,6 +9,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.logging.Level;
 
 public class BlueMapWebMarkersPlugin extends JavaPlugin {
 
@@ -24,8 +25,8 @@ public class BlueMapWebMarkersPlugin extends JavaPlugin {
             try {
                 storageManager.syncWithBlueMap(api);
                 httpInjector.attach(api);
-            } catch (Exception e) {
-                getLogger().warning("Error during initial BlueMap sync: " + e.getMessage());
+            } catch (Throwable t) {
+                getLogger().log(Level.SEVERE, "Error during initial BlueMap sync: " + t.getMessage(), t);
             }
         }, 500, TimeUnit.MILLISECONDS);
     };

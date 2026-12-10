@@ -1,5 +1,5 @@
 name: BlueMapWebMarkers
-version: '1.2.0'
+version: '1.2.1'
 main: cc.sebay.bmwebmarkers.BlueMapWebMarkersPlugin
 api-version: '1.21'
 folia-supported: true
@@ -9,6 +9,7 @@ softdepend:
   - BMMarker
 authors:
   - sebay
+  - SkyExit
 description: Interactive in-browser marker creator (Shapes, Extrudes, POIs, Lines) directly inside BlueMap WebApp.
 commands:
   bmwebmarkers:
