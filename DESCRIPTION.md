@@ -21,7 +21,7 @@ Follow these steps to install the plugin and start creating markers directly on 
 ### Installation
 
 1. Ensure your server is running Paper, Purpur, or Folia 1.21+ with BlueMap 5.x installed.
-2. Place `BlueMapWebMarkers-1.2.0.jar` in your server's `plugins/` directory, replacing the previous BlueMapWebMarkers JAR if installed.
+2. Place `BlueMapWebMarkers-1.2.2.jar` in your server's `plugins/` directory, replacing the previous BlueMapWebMarkers JAR if installed.
 3. Restart your server.
 
 ### Admin Token

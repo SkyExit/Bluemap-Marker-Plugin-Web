@@ -99,6 +99,7 @@
   };
 
   let previewMarkerSet = null;
+  let hiddenSavedMarker = null;
   const previewVertices = [];
   let vertexGeometry;
   let vertexMaterial;
@@ -446,7 +447,26 @@
       positionPreviewVertex(index);
     }
     updatePreviewMarker(count);
+    syncSavedMarkerVisibility(viewer.markers);
     viewer.redraw();
+  }
+
+  function syncSavedMarkerVisibility(markerRoot) {
+    const editing = state.editing;
+    const hasPreview = markerRoot.markerSets.get(PREVIEW_SET_ID)?.markers.has(PREVIEW_MARKER_ID);
+    const savedMarker = editing && hasPreview && state.draftMapId === getActiveMapId()
+      ? markerRoot.markerSets.get(editing.setId)?.markers.get(editing.id)
+      : undefined;
+    if (savedMarker === hiddenSavedMarker?.marker) return;
+
+    if (hiddenSavedMarker) {
+      hiddenSavedMarker.marker.visible = hiddenSavedMarker.wasVisible;
+      hiddenSavedMarker = null;
+    }
+    if (savedMarker) {
+      hiddenSavedMarker = { marker: savedMarker, wasVisible: savedMarker.visible };
+      savedMarker.visible = false;
+    }
   }
 
   function createPreviewVertex(BM, viewer, index) {
@@ -803,8 +823,8 @@
     try {
       const data = await editorRequest("upsert", { method: "POST", data: payload });
       showToast(`Saved “${marker.label}” to BlueMap.`);
-      startNewMarker(state.type);
       await Promise.all([refreshMapMarkers(data.mapId), refreshServerData()]);
+      startNewMarker(state.type);
     } catch (error) {
       handleMutationError("Could not save claim", error);
     } finally {
@@ -1834,10 +1854,11 @@
       BM.NormalMarkerManager.__bmEditorPatched = true;
       BM.NormalMarkerManager.prototype.updateFromData = function (data) {
         this.root.updateMarkerSetsFromData(data, ["bm-players", "bm-popup-set", PREVIEW_SET_ID]);
+        syncSavedMarkerVisibility(this.root);
         return true;
       };
       BM.NormalMarkerManager.prototype.clear = function () {
-        this.root.updateMarkerSetsFromData({}, ["bm-players", "bm-popup-set", PREVIEW_SET_ID]);
+        this.updateFromData({});
       };
     }
 

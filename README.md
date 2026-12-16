@@ -41,7 +41,7 @@ Say goodbye to awkward in-game commands and guessing coordinates: create **Shape
 
 ### 1. Installation
 1. Ensure your server is running **Paper / Purpur / Folia 1.21+** with **BlueMap 5.x** installed.
-2. Build `BlueMapWebMarkers-1.2.0.jar` from source or download it from your fork's Releases page.
+2. Build `BlueMapWebMarkers-1.2.2.jar` from source or download it from your fork's Releases page.
 3. Place the JAR in your server's `plugins/` directory, replacing the previous BlueMapWebMarkers JAR if installed.
 4. Restart your server.
 
@@ -151,7 +151,7 @@ cd Bluemap-Marker-Plugin-Web
 
 The compiled plugin jar will be generated at:
 ```text
-build/libs/BlueMapWebMarkers-1.2.0.jar
+build/libs/BlueMapWebMarkers-1.2.2.jar
 ```
 
 ---
