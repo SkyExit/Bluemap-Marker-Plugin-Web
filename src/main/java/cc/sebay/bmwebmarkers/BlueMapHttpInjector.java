@@ -44,6 +44,7 @@ public class BlueMapHttpInjector {
     private static final Pattern ADMIN_ROUTE_PATTERN = Pattern.compile("^admin(?:/.*)?$");
     private static final Pattern USERS_ROUTE_PATTERN = Pattern.compile("^users(?:/.*)?$");
     private static final Pattern POI_ICON_PATTERN = Pattern.compile("^poi-icon/([0-9a-f]{6})\\.svg$");
+    private static final Pattern STATION_ICON_PATTERN = Pattern.compile("^station-icon/([0-9a-f]{6}(?:-[0-9a-f]{6}){0,7}|none)\\.svg$");
 
     private final BlueMapWebMarkersPlugin plugin;
     private final MarkerStorageManager storageManager;
@@ -230,12 +231,15 @@ public class BlueMapHttpInjector {
                 if (path.equals("session")) return success(identity(access.authenticate(req)));
                 var pin = POI_ICON_PATTERN.matcher(path);
                 if (pin.matches()) return handlePoiIcon(pin.group(1));
+                var stIcon = STATION_ICON_PATTERN.matcher(path);
+                if (stIcon.matches()) return handleStationIcon(stIcon.group(1));
                 if (path.equals("claims")) {
                     EditorAccess.Identity actor = access.authenticate(req);
                     String mapId = requestMap(req);
                     JsonObject result = new JsonObject();
                     result.addProperty("mapId", mapId);
                     result.add("sets", storageManager.listMarkers(api, actor, mapId));
+                    result.add("train", storageManager.getTrainData(api, actor, mapId));
                     return success(result);
                 }
                 if (path.equals("markers")) {
@@ -261,6 +265,12 @@ public class BlueMapHttpInjector {
                         return handleUpsertMarker(api, req);
                     case "delete":
                         return handleDeleteMarker(api, req);
+                    case "train/line/upsert":
+                        return handleUpsertTrainLine(api, req);
+                    case "train/line/delete":
+                        return handleDeleteTrainLine(api, req);
+                    case "train/settings":
+                        return handleSaveTrainSettings(api, req);
                     default:
                         break;
                 }
@@ -291,14 +301,23 @@ public class BlueMapHttpInjector {
         res.add("maps", maps);
 
         JsonObject defaultSets = new JsonObject();
-        for (String type : new String[]{"poi", "shape", "extrude", "line"}) {
+        for (String type : new String[]{"poi", "shape", "extrude", "line", "train"}) {
             boolean poi = "poi".equals(type);
+            boolean train = "train".equals(type);
             JsonObject set = new JsonObject();
-            set.addProperty("id", plugin.getConfig().getString("default-sets." + type + ".id", poi ? "1" : "2"));
-            set.addProperty("label", plugin.getConfig().getString("default-sets." + type + ".label", poi ? "SPAWN" : "Bases"));
+            String defaultId = train ? MarkerStorageManager.DEFAULT_TRAIN_SET_ID : poi ? "1" : "2";
+            String defaultLabel = train ? MarkerStorageManager.DEFAULT_TRAIN_SET_LABEL : poi ? "SPAWN" : "Bases";
+            set.addProperty("id", plugin.getConfig().getString("default-sets." + type + ".id", defaultId));
+            set.addProperty("label", plugin.getConfig().getString("default-sets." + type + ".label", defaultLabel));
             defaultSets.add(type, set);
         }
         res.add("defaultSets", defaultSets);
+        TrainNetworkRouter.TrainSettings trainDefaults = storageManager.defaultTrainSettings();
+        JsonObject trainDefaultsJson = new JsonObject();
+        trainDefaultsJson.addProperty("lineSpacing", trainDefaults.lineSpacing());
+        trainDefaultsJson.addProperty("lineWidth", trainDefaults.lineWidth());
+        trainDefaultsJson.addProperty("routeStyle", trainDefaults.routeStyle());
+        res.add("trainDefaults", trainDefaultsJson);
         JsonArray protectedMarkers = new JsonArray();
         plugin.getConfig().getStringList("protected-markers").forEach(protectedMarkers::add);
         res.add("protectedMarkers", protectedMarkers);
@@ -343,8 +362,11 @@ public class BlueMapHttpInjector {
             result = storageManager.saveLegacyMarker(api, mapId, setId, requiredString(payload, "markerId"), setLabel, marker);
         } else {
             String requestId = optionalString(payload, "requestId");
+            String kind = optionalString(payload, "kind");
+            List<String> trainLines = optionalStringList(payload, "trainLines");
             result = storageManager.saveClaim(api, actor, mapId, setId, markerId, revision(payload),
-                    requestId == null ? null : UUID.fromString(requestId), marker, optionalString(payload, "color"), setLabel);
+                    requestId == null ? null : UUID.fromString(requestId), marker, optionalString(payload, "color"),
+                    setLabel, kind, trainLines);
         }
         return success(result);
     }
@@ -374,6 +396,76 @@ public class BlueMapHttpInjector {
                   <circle cx="12" cy="11" r="3" fill="#fff"/>
                 </svg>
                 """.formatted(color));
+        return response;
+    }
+
+    private HttpResponse handleUpsertTrainLine(BlueMapAPI api, HttpRequest req) throws IOException {
+        EditorAccess.Identity actor = access.authenticate(req);
+        JsonObject payload = readPayload(req);
+        String mapId = requiredString(payload, "mapId");
+        String lineId = optionalString(payload, "lineId");
+        String name = optionalString(payload, "name");
+        String color = optionalString(payload, "color");
+        Boolean loop = optionalBoolean(payload, "loop");
+        List<String> stations = optionalStringList(payload, "stations");
+        boolean autoOrder = Boolean.TRUE.equals(optionalBoolean(payload, "autoOrder"));
+        return success(storageManager.saveTrainLine(api, actor, mapId, lineId, name, color, loop, stations, autoOrder));
+    }
+
+    private HttpResponse handleDeleteTrainLine(BlueMapAPI api, HttpRequest req) throws IOException {
+        EditorAccess.Identity actor = access.authenticate(req);
+        JsonObject payload = readPayload(req);
+        String mapId = requiredString(payload, "mapId");
+        String lineId = requiredString(payload, "lineId");
+        return success(storageManager.deleteTrainLine(api, actor, mapId, lineId));
+    }
+
+    private HttpResponse handleSaveTrainSettings(BlueMapAPI api, HttpRequest req) throws IOException {
+        EditorAccess.Identity actor = access.authenticate(req);
+        JsonObject payload = readPayload(req);
+        String mapId = requiredString(payload, "mapId");
+        Double lineSpacing = optionalDouble(payload, "lineSpacing");
+        Integer lineWidth = optionalInt(payload, "lineWidth");
+        String routeStyle = optionalString(payload, "routeStyle");
+        return success(storageManager.saveTrainSettings(api, actor, mapId, lineSpacing, lineWidth, routeStyle));
+    }
+
+    private HttpResponse handleStationIcon(String spec) {
+        HttpResponse response = new HttpResponse(HttpStatusCode.OK);
+        response.setHeader("Content-Type", "image/svg+xml; charset=UTF-8");
+        response.setHeader("Cache-Control", "public, max-age=86400");
+        if ("none".equals(spec)) {
+            response.setBody("""
+                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+                      <circle cx="12" cy="12" r="10.5" fill="#18181b" stroke="#ffffff" stroke-width="2"/>
+                      <text x="12" y="16.5" text-anchor="middle" fill="#ffffff" font-family="system-ui,sans-serif" font-size="13" font-weight="800">U</text>
+                    </svg>
+                    """);
+            return response;
+        }
+        String[] colors = spec.split("-");
+        if (colors.length == 1) {
+            response.setBody("""
+                    <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22">
+                      <circle cx="11" cy="11" r="10" fill="#111827"/>
+                      <circle cx="11" cy="11" r="8.5" fill="#%s"/>
+                      <circle cx="11" cy="11" r="4.5" fill="#ffffff"/>
+                    </svg>
+                    """.formatted(colors[0]));
+            return response;
+        }
+        int count = colors.length;
+        int width = 16 + count * 10;
+        StringBuilder dots = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            int cx = 13 + i * 10;
+            dots.append("  <circle cx=\"").append(cx).append("\" cy=\"11\" r=\"4.2\" fill=\"#").append(colors[i]).append("\"/>\n");
+        }
+        response.setBody("""
+                <svg xmlns="http://www.w3.org/2000/svg" width="%d" height="22" viewBox="0 0 %d 22">
+                  <rect x="1.5" y="1.5" width="%d" height="19" rx="9.5" fill="#ffffff" stroke="#111827" stroke-width="2.5"/>
+                %s</svg>
+                """.formatted(width, width, width - 3, dots));
         return response;
     }
 
@@ -445,6 +537,48 @@ public class BlueMapHttpInjector {
         String value = optionalString(payload, key);
         if (value == null) throw new IllegalArgumentException("Missing " + key + ".");
         return value;
+    }
+
+    private static Boolean optionalBoolean(JsonObject payload, String key) {
+        JsonElement value = payload.get(key);
+        if (value == null || value.isJsonNull()) return null;
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isBoolean()) {
+            throw new IllegalArgumentException("Expected a boolean for " + key + ".");
+        }
+        return value.getAsBoolean();
+    }
+
+    private static Double optionalDouble(JsonObject payload, String key) {
+        JsonElement value = payload.get(key);
+        if (value == null || value.isJsonNull()) return null;
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
+            throw new IllegalArgumentException("Expected a number for " + key + ".");
+        }
+        double d = value.getAsDouble();
+        if (!Double.isFinite(d)) throw new IllegalArgumentException("Expected a finite number for " + key + ".");
+        return d;
+    }
+
+    private static Integer optionalInt(JsonObject payload, String key) {
+        Double d = optionalDouble(payload, key);
+        return d == null ? null : (int) Math.round(d);
+    }
+
+    private static List<String> optionalStringList(JsonObject payload, String key) {
+        JsonElement value = payload.get(key);
+        if (value == null || value.isJsonNull()) return null;
+        if (!value.isJsonArray()) {
+            throw new IllegalArgumentException("Expected an array for " + key + ".");
+        }
+        List<String> list = new ArrayList<>();
+        for (JsonElement elem : value.getAsJsonArray()) {
+            if (!elem.isJsonPrimitive() || !elem.getAsJsonPrimitive().isString()) {
+                throw new IllegalArgumentException("Expected string entries for " + key + ".");
+            }
+            String s = elem.getAsString().trim();
+            if (!s.isEmpty()) list.add(s);
+        }
+        return list;
     }
 
     private String defaultMap() {

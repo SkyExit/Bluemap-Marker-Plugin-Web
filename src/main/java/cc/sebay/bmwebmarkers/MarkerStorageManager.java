@@ -38,9 +38,11 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -49,6 +51,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
+
+import static cc.sebay.bmwebmarkers.TrainNetworkRouter.Point3d;
+import static cc.sebay.bmwebmarkers.TrainNetworkRouter.TrainLine;
+import static cc.sebay.bmwebmarkers.TrainNetworkRouter.TrainNetwork;
+import static cc.sebay.bmwebmarkers.TrainNetworkRouter.TrainSettings;
 
 /** Owns the editable marker state and projects it into BlueMap's live marker sets. */
 public class MarkerStorageManager {
@@ -63,7 +70,12 @@ public class MarkerStorageManager {
             .ofPattern("dd.MM.uuuu '·' HH:mm", Locale.ROOT);
     private static final long DEFAULT_MAX_REGION_AREA = 1_000_000;
     private static final int MAX_TEXT_LENGTH = 128;
+    private static final int MAX_LINE_NAME_LENGTH = 32;
     private static final String DEFAULT_COLOR = "#3b82f6";
+    static final String TRAIN_TRACK_PREFIX = "train-track-";
+    static final String STATION_KIND = "station";
+    static final String DEFAULT_TRAIN_SET_ID = "3";
+    static final String DEFAULT_TRAIN_SET_LABEL = "Train";
 
     private final BlueMapWebMarkersPlugin plugin;
     private final Path markersDir;
@@ -88,6 +100,23 @@ public class MarkerStorageManager {
         maxRegionArea = configuredArea > 0 ? configuredArea : DEFAULT_MAX_REGION_AREA;
     }
 
+    String trainSetId() {
+        String id = plugin.getConfig().getString("default-sets.train.id", DEFAULT_TRAIN_SET_ID);
+        return id == null || id.isBlank() ? DEFAULT_TRAIN_SET_ID : id.trim();
+    }
+
+    String trainSetLabel() {
+        String label = plugin.getConfig().getString("default-sets.train.label", DEFAULT_TRAIN_SET_LABEL);
+        return label == null || label.isBlank() ? DEFAULT_TRAIN_SET_LABEL : label.trim();
+    }
+
+    TrainSettings defaultTrainSettings() {
+        double spacing = plugin.getConfig().getDouble("train.line-spacing", TrainNetworkRouter.DEFAULT_LINE_SPACING);
+        int width = plugin.getConfig().getInt("train.line-width", TrainNetworkRouter.DEFAULT_LINE_WIDTH);
+        String style = plugin.getConfig().getString("train.route-style", TrainNetworkRouter.DEFAULT_ROUTE_STYLE);
+        return TrainSettings.clamped(spacing, width, style);
+    }
+
     public boolean isProtected(String mapId, String setId, String markerId) {
         return protectedMarkers.contains((mapId + ":" + setId + ":" + markerId).toLowerCase(Locale.ROOT));
     }
@@ -104,7 +133,8 @@ public class MarkerStorageManager {
                     MarkerSet staged = original;
                     for (var marker : entry.getValue().getMarkers().entrySet()) {
                         String markerId = marker.getKey();
-                        if (state.claims().containsKey(markerId)
+                        if (markerId.startsWith(TRAIN_TRACK_PREFIX)
+                                || state.claims().containsKey(markerId)
                                 || (original != null && original.getMarkers().containsKey(markerId))) continue;
                         if (staged == original) {
                             staged = cloneSet(original == null ? entry.getValue() : original);
@@ -135,8 +165,9 @@ public class MarkerStorageManager {
             for (var entry : map.getMarkerSets().entrySet()) {
                 JsonObject set = editorSet(sets, entry.getKey(), entry.getValue().getLabel());
                 for (var marker : entry.getValue().getMarkers().entrySet()) {
-                    if (!state.claims().containsKey(marker.getKey())) {
-                        set.getAsJsonObject("markers").add(marker.getKey(), markerJson(marker.getValue()));
+                    String markerId = marker.getKey();
+                    if (!state.claims().containsKey(markerId) && !markerId.startsWith(TRAIN_TRACK_PREFIX)) {
+                        set.getAsJsonObject("markers").add(markerId, markerJson(marker.getValue()));
                     }
                 }
             }
@@ -145,15 +176,88 @@ public class MarkerStorageManager {
             Claim claim = entry.getValue();
             if (claim.deleted() || !canEdit(actor, claim)) continue;
             MarkerSet set = state.sets().get(claim.setId());
+            if (set == null || !set.getMarkers().containsKey(entry.getKey())) continue;
             editorSet(sets, claim.setId(), set.getLabel()).getAsJsonObject("markers")
-                    .add(entry.getKey(), claimJson(set.getMarkers().get(entry.getKey()), claim));
+                    .add(entry.getKey(), claimJson(set.getMarkers().get(entry.getKey()), entry.getKey(), claim, state));
         }
         return sets;
     }
 
+    synchronized JsonObject getTrainData(BlueMapAPI api, EditorAccess.Identity actor, String mapId) throws IOException {
+        requireMap(api, mapId);
+        MapState state = loadState(mapId);
+        return buildTrainDataJson(state, actor);
+    }
+
+    private JsonObject buildTrainDataJson(MapState state, EditorAccess.Identity actor) {
+        JsonObject trainJson = new JsonObject();
+        trainJson.addProperty("setId", trainSetId());
+        trainJson.addProperty("setLabel", trainSetLabel());
+
+        TrainSettings settings = state.train().settings();
+        JsonObject settingsJson = new JsonObject();
+        settingsJson.addProperty("lineSpacing", settings.lineSpacing());
+        settingsJson.addProperty("lineWidth", settings.lineWidth());
+        settingsJson.addProperty("routeStyle", settings.routeStyle());
+        trainJson.add("settings", settingsJson);
+
+        Map<String, Point3d> stationPositions = activeStationPositions(state);
+        List<TrainLine> sortedLines = new ArrayList<>(state.train().lines().values());
+        sortedLines.sort(TrainNetworkRouter.LINE_COMPARATOR);
+
+        JsonArray linesArr = new JsonArray();
+        for (TrainLine line : sortedLines) {
+            JsonObject obj = new JsonObject();
+            obj.addProperty("id", line.id());
+            obj.addProperty("name", line.name());
+            obj.addProperty("color", line.color());
+            obj.addProperty("loop", line.loop());
+            obj.addProperty("username", line.username() == null ? "Admin" : line.username());
+            obj.addProperty("canDelete", actor != null && (actor.admin() || Objects.equals(actor.playerId(), line.owner())));
+            JsonArray stationsArr = new JsonArray();
+            for (String stId : line.stations()) {
+                if (stationPositions.containsKey(stId)) stationsArr.add(stId);
+            }
+            obj.add("stations", stationsArr);
+            linesArr.add(obj);
+        }
+        trainJson.add("lines", linesArr);
+
+        JsonArray stationsArr = new JsonArray();
+        List<Map.Entry<String, Claim>> activeStations = new ArrayList<>();
+        for (var entry : state.claims().entrySet()) {
+            Claim claim = entry.getValue();
+            if (!claim.deleted() && STATION_KIND.equals(claim.kind()) && stationPositions.containsKey(entry.getKey())) {
+                activeStations.add(entry);
+            }
+        }
+        activeStations.sort(Comparator.comparing(e -> e.getValue().name(), String.CASE_INSENSITIVE_ORDER));
+        for (var entry : activeStations) {
+            String stId = entry.getKey();
+            Claim claim = entry.getValue();
+            Point3d pos = stationPositions.get(stId);
+            JsonObject stObj = new JsonObject();
+            stObj.addProperty("id", stId);
+            stObj.addProperty("name", claim.name());
+            stObj.addProperty("setId", claim.setId());
+            stObj.addProperty("x", pos.x());
+            stObj.addProperty("y", pos.y());
+            stObj.addProperty("z", pos.z());
+            stObj.addProperty("username", claim.username());
+            JsonArray serving = new JsonArray();
+            for (TrainLine line : linesServingStation(state.train(), stId)) {
+                serving.add(line.id());
+            }
+            stObj.add("lines", serving);
+            stationsArr.add(stObj);
+        }
+        trainJson.add("stations", stationsArr);
+        return trainJson;
+    }
+
     synchronized JsonObject saveClaim(BlueMapAPI api, EditorAccess.Identity actor, String mapId, String setId,
                                       String markerId, Long revision, UUID requestId, JsonObject input,
-                                      String color, String setLabel) throws IOException {
+                                      String color, String setLabel, String kind, List<String> trainLines) throws IOException {
         BlueMapMap map = requireMap(api, mapId);
         MapState state = loadState(mapId);
         Claim previous = null;
@@ -182,6 +286,14 @@ public class MarkerStorageManager {
             throw new IllegalArgumentException("This marker location is protected.");
         }
 
+        if (kind != null && !STATION_KIND.equals(kind)) {
+            throw new IllegalArgumentException("Unsupported claim kind.");
+        }
+        String type = input.get("type").getAsString();
+        if (STATION_KIND.equals(kind) && !"poi".equals(type)) {
+            throw new IllegalArgumentException("A train station must be a POI marker.");
+        }
+
         UUID owner = previous == null ? actor.playerId() : previous.owner();
         String username = previous == null || !actor.admin() ? actor.username() : previous.username();
         String name = requiredName(input, previous);
@@ -192,7 +304,7 @@ public class MarkerStorageManager {
         chosenColor = chosenColor.toLowerCase(Locale.ROOT);
         String time = OffsetDateTime.now().format(SERVER_TIME);
         Claim claim = new Claim(setId, owner, username, previous == null ? 1 : previous.revision() + 1,
-                time, name, chosenColor, previous == null ? requestId : previous.requestId(), false);
+                time, name, chosenColor, previous == null ? requestId : previous.requestId(), false, kind);
 
         Marker marker = buildClaimMarker(input, claim, !actor.admin());
         Marker previousMarker = previous == null ? null : state.sets().get(previous.setId()).getMarkers().get(markerId);
@@ -208,6 +320,42 @@ public class MarkerStorageManager {
         target.getMarkers().put(markerId, marker);
         updated.sets().put(setId, target);
         updated.claims().put(markerId, claim);
+
+        boolean wasStation = previous != null && STATION_KIND.equals(previous.kind());
+        boolean isStation = STATION_KIND.equals(kind);
+        if (isStation) {
+            if (trainLines != null) {
+                Map<String, Point3d> stationPositions = activeStationPositions(updated);
+                Set<String> selected = new LinkedHashSet<>(trainLines);
+                for (String lineId : selected) {
+                    if (!updated.train().lines().containsKey(lineId)) {
+                        throw new IllegalArgumentException("Unknown train line ID: " + lineId);
+                    }
+                }
+                Map<String, TrainLine> newLines = updated.train().lines();
+                for (var entry : new ArrayList<>(newLines.entrySet())) {
+                    TrainLine line = entry.getValue();
+                    boolean has = line.stations().contains(markerId);
+                    boolean want = selected.contains(line.id());
+                    if (want && !has) {
+                        List<String> nextStations = TrainNetworkRouter.insertStationCheapest(
+                                line.stations(), markerId, stationPositions);
+                        newLines.put(line.id(), new TrainLine(line.id(), line.name(), line.color(),
+                                nextStations, line.loop(), line.owner(), line.username()));
+                    } else if (!want && has) {
+                        List<String> nextStations = new ArrayList<>(line.stations());
+                        nextStations.remove(markerId);
+                        newLines.put(line.id(), new TrainLine(line.id(), line.name(), line.color(),
+                                nextStations, line.loop(), line.owner(), line.username()));
+                    }
+                }
+            }
+            rebuildTrainNetwork(updated);
+        } else if (wasStation) {
+            removeStationFromLines(updated.train(), markerId);
+            rebuildTrainNetwork(updated);
+        }
+
         persist(mapId, updated);
         MarkerSet liveTarget = map.getMarkerSets().get(setId);
         if (actor.admin() && liveTarget != null && setLabel != null) liveTarget.setLabel(target.getLabel());
@@ -225,8 +373,137 @@ public class MarkerStorageManager {
         target.getMarkers().remove(markerId);
         updated.sets().put(claim.setId(), target);
         updated.claims().put(markerId, claim.asDeleted());
+        if (STATION_KIND.equals(claim.kind())) {
+            removeStationFromLines(updated.train(), markerId);
+            rebuildTrainNetwork(updated);
+        }
         persist(mapId, updated);
         publishAndBroadcast(api, map, updated);
+    }
+
+    synchronized JsonObject saveTrainLine(BlueMapAPI api, EditorAccess.Identity actor, String mapId,
+                                          String lineId, String name, String color, Boolean loop,
+                                          List<String> stations, boolean autoOrder) throws IOException {
+        BlueMapMap map = requireMap(api, mapId);
+        MapState state = loadState(mapId);
+        MapState updated = state.copy();
+        TrainLine existing = null;
+        if (lineId != null) {
+            existing = updated.train().lines().get(lineId);
+            if (existing == null) {
+                throw new EditorRequestException(HttpStatusCode.NOT_FOUND, "line_missing", "Train line not found.");
+            }
+        }
+
+        String lineName = name == null ? (existing == null ? null : existing.name()) : name.trim();
+        if (lineName == null || lineName.isBlank() || lineName.length() > MAX_LINE_NAME_LENGTH
+                || lineName.codePoints().anyMatch(cp -> Character.isISOControl(cp)
+                || Character.getType(cp) == Character.LINE_SEPARATOR
+                || Character.getType(cp) == Character.PARAGRAPH_SEPARATOR)) {
+            throw new IllegalArgumentException("Enter a train line name (1-" + MAX_LINE_NAME_LENGTH + " chars) on a single line.");
+        }
+        for (TrainLine other : updated.train().lines().values()) {
+            if (existing != null && other.id().equals(existing.id())) continue;
+            if (other.name().equalsIgnoreCase(lineName)) {
+                throw new IllegalArgumentException("A train line named \"" + lineName + "\" already exists.");
+            }
+        }
+
+        String lineColor = color == null
+                ? (existing == null ? DEFAULT_COLOR : existing.color())
+                : color.trim();
+        if (!COLOR.matcher(lineColor).matches()) {
+            throw new IllegalArgumentException("Invalid train line color.");
+        }
+        lineColor = lineColor.toLowerCase(Locale.ROOT);
+
+        boolean lineLoop = loop != null ? loop : (existing != null && existing.loop());
+        Map<String, Point3d> stationPositions = activeStationPositions(updated);
+
+        List<String> nextStations;
+        if (stations != null) {
+            nextStations = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (String stId : stations) {
+                if (stId != null && stationPositions.containsKey(stId) && seen.add(stId)) {
+                    nextStations.add(stId);
+                }
+            }
+        } else {
+            nextStations = existing == null ? new ArrayList<>() : new ArrayList<>(existing.stations());
+            nextStations.removeIf(stId -> !stationPositions.containsKey(stId));
+        }
+
+        if (autoOrder && nextStations.size() >= 2) {
+            nextStations = TrainNetworkRouter.autoOrderStations(nextStations, stationPositions);
+        }
+
+        String finalId = lineId;
+        if (finalId == null) {
+            do {
+                finalId = "line-" + UUID.randomUUID().toString().substring(0, 8);
+            } while (updated.train().lines().containsKey(finalId));
+        }
+
+        UUID owner = existing == null ? actor.playerId() : existing.owner();
+        String username = existing == null ? actor.username() : existing.username();
+        TrainLine saved = new TrainLine(finalId, lineName, lineColor, nextStations, lineLoop, owner, username);
+        updated.train().lines().put(finalId, saved);
+        rebuildTrainNetwork(updated);
+        persist(mapId, updated);
+        publishAndBroadcast(api, map, updated);
+
+        JsonObject response = new JsonObject();
+        response.addProperty("lineId", finalId);
+        response.add("train", buildTrainDataJson(updated, actor));
+        return response;
+    }
+
+    synchronized JsonObject deleteTrainLine(BlueMapAPI api, EditorAccess.Identity actor, String mapId,
+                                            String lineId) throws IOException {
+        BlueMapMap map = requireMap(api, mapId);
+        MapState state = loadState(mapId);
+        TrainLine existing = state.train().lines().get(lineId);
+        if (existing == null) {
+            throw new EditorRequestException(HttpStatusCode.NOT_FOUND, "line_missing", "Train line not found.");
+        }
+        if (!actor.admin() && !Objects.equals(actor.playerId(), existing.owner())) {
+            throw new EditorRequestException(HttpStatusCode.FORBIDDEN, "not_owner",
+                    "Only the line creator or an admin can delete this train line.");
+        }
+        MapState updated = state.copy();
+        updated.train().lines().remove(lineId);
+        rebuildTrainNetwork(updated);
+        persist(mapId, updated);
+        publishAndBroadcast(api, map, updated);
+
+        JsonObject response = new JsonObject();
+        response.add("train", buildTrainDataJson(updated, actor));
+        return response;
+    }
+
+    synchronized JsonObject saveTrainSettings(BlueMapAPI api, EditorAccess.Identity actor, String mapId,
+                                              Double lineSpacing, Integer lineWidth, String routeStyle) throws IOException {
+        BlueMapMap map = requireMap(api, mapId);
+        MapState state = loadState(mapId);
+        TrainSettings current = state.train().settings();
+        TrainSettings next = TrainSettings.clamped(
+                lineSpacing != null ? lineSpacing : current.lineSpacing(),
+                lineWidth != null ? lineWidth : current.lineWidth(),
+                routeStyle != null ? routeStyle : current.routeStyle()
+        );
+        MapState updated = new MapState(
+                new LinkedHashMap<>(state.sets()),
+                new LinkedHashMap<>(state.claims()),
+                new TrainNetwork(state.train().copy().lines(), next)
+        );
+        rebuildTrainNetwork(updated);
+        persist(mapId, updated);
+        publishAndBroadcast(api, map, updated);
+
+        JsonObject response = new JsonObject();
+        response.add("train", buildTrainDataJson(updated, actor));
+        return response;
     }
 
     synchronized JsonObject saveLegacyMarker(BlueMapAPI api, String mapId, String setId, String markerId,
@@ -287,7 +564,7 @@ public class MarkerStorageManager {
     }
 
     private Marker requireLegacy(BlueMapMap map, MapState state, String setId, String markerId) {
-        if (state.claims().containsKey(markerId)) throw revisionConflict();
+        if (state.claims().containsKey(markerId) || markerId.startsWith(TRAIN_TRACK_PREFIX)) throw revisionConflict();
         if (isProtected(map.getId(), setId, markerId)) {
             throw new EditorRequestException(HttpStatusCode.FORBIDDEN, "protected_marker", "This marker is protected.");
         }
@@ -318,10 +595,11 @@ public class MarkerStorageManager {
     }
 
     private void validateSet(BlueMapMap map, MapState state, EditorAccess.Identity actor, String setId, Claim previous) {
-        if ("1".equals(setId) || "2".equals(setId)) return;
+        if ("1".equals(setId) || "2".equals(setId) || trainSetId().equals(setId)) return;
         if (previous != null && previous.setId().equals(setId)) return;
         if (actor.admin() && (map.getMarkerSets().containsKey(setId) || state.sets().containsKey(setId)
-                || CLAIM_TYPES.stream().anyMatch(type -> setId.equals(plugin.getConfig().getString("default-sets." + type + ".id"))))) {
+                || CLAIM_TYPES.stream().anyMatch(type -> setId.equals(plugin.getConfig().getString("default-sets." + type + ".id")))
+                || setId.equals(plugin.getConfig().getString("default-sets.train.id")))) {
             return;
         }
         throw new IllegalArgumentException("Unknown or unavailable marker set.");
@@ -342,7 +620,8 @@ public class MarkerStorageManager {
     private String defaultSetLabel(String setId) {
         if ("1".equals(setId)) return plugin.getConfig().getString("default-sets.poi.label", "SPAWN");
         if ("2".equals(setId)) return plugin.getConfig().getString("default-sets.shape.label", "Bases");
-        for (String type : new String[]{"poi", "shape", "extrude", "line"}) {
+        if (trainSetId().equals(setId)) return trainSetLabel();
+        for (String type : new String[]{"poi", "shape", "extrude", "line", "train"}) {
             if (setId.equals(plugin.getConfig().getString("default-sets." + type + ".id"))) {
                 return plugin.getConfig().getString("default-sets." + type + ".label", setId);
             }
@@ -473,13 +752,203 @@ public class MarkerStorageManager {
     }
 
     private static String claimDetail(Claim claim) {
-        String created = claim.created();
-        try {
-            created = OffsetDateTime.parse(created, SERVER_TIME).format(DISPLAY_TIME);
-        } catch (DateTimeParseException ignored) {
-            // Keep the original value if it uses an unknown timestamp format.
+        return popupRow("Name:", claim.name()) + popupRow("User:", claim.username())
+                + popupRow("Created:", formatDisplayTime(claim.created()));
+    }
+
+    private static String stationDetail(Claim claim, List<TrainLine> servingLines) {
+        StringBuilder html = new StringBuilder();
+        html.append(popupRow("Station:", claim.name()));
+        if (servingLines != null && !servingLines.isEmpty()) {
+            StringBuilder badges = new StringBuilder();
+            for (TrainLine line : servingLines) {
+                badges.append(lineBadgeHtml(line)).append(' ');
+            }
+            html.append("<div class=\"bm-editor-popup-row\"><strong>Lines:</strong> ")
+                    .append(badges.toString().trim()).append("</div>");
         }
-        return popupRow("Name:", claim.name()) + popupRow("User:", claim.username()) + popupRow("Created:", created);
+        html.append(popupRow("User:", claim.username()));
+        html.append(popupRow("Created:", formatDisplayTime(claim.created())));
+        return html.toString();
+    }
+
+    private static String trainLineDetail(TrainLine line, Map<String, String> stationNames) {
+        StringBuilder html = new StringBuilder();
+        html.append("<div class=\"bm-editor-popup-row\">").append(lineBadgeHtml(line)).append("</div>");
+        List<String> names = new ArrayList<>();
+        for (String stId : line.stations()) {
+            String n = stationNames.get(stId);
+            if (n != null) names.add(escapeHtml(n));
+        }
+        if (!names.isEmpty()) {
+            String sep = " \u2192 ";
+            String route = String.join(sep, names);
+            if (line.loop() && names.size() >= 3) route += " \u21BA";
+            html.append("<div class=\"bm-editor-popup-row\"><strong>Route:</strong> ").append(route).append("</div>");
+        }
+        return html.toString();
+    }
+
+    private static String lineBadgeHtml(TrainLine line) {
+        String fg = TrainNetworkRouter.badgeTextColor(line.color());
+        return "<span class=\"bm-train-badge\" style=\"background:" + escapeHtml(line.color())
+                + ";color:" + fg + ";\">" + escapeHtml(line.name()) + "</span>";
+    }
+
+    private static String formatDisplayTime(String created) {
+        try {
+            return OffsetDateTime.parse(created, SERVER_TIME).format(DISPLAY_TIME);
+        } catch (DateTimeParseException ignored) {
+            return created;
+        }
+    }
+
+    private static Map<String, Point3d> activeStationPositions(MapState state) {
+        Map<String, Point3d> positions = new LinkedHashMap<>();
+        for (var entry : state.claims().entrySet()) {
+            Claim claim = entry.getValue();
+            if (claim.deleted() || !STATION_KIND.equals(claim.kind())) continue;
+            MarkerSet set = state.sets().get(claim.setId());
+            if (set == null) continue;
+            Marker marker = set.getMarkers().get(entry.getKey());
+            if (marker instanceof POIMarker poi) {
+                JsonObject json = markerJson(poi);
+                if (json.has("position") && json.get("position").isJsonObject()) {
+                    JsonObject pos = json.getAsJsonObject("position");
+                    positions.put(entry.getKey(), new Point3d(
+                            pos.get("x").getAsDouble(),
+                            pos.get("y").getAsDouble(),
+                            pos.get("z").getAsDouble()
+                    ));
+                }
+            }
+        }
+        return positions;
+    }
+
+    private static List<TrainLine> linesServingStation(TrainNetwork network, String stationId) {
+        List<TrainLine> serving = new ArrayList<>();
+        for (TrainLine line : network.lines().values()) {
+            if (line.stations().contains(stationId)) serving.add(line);
+        }
+        serving.sort(TrainNetworkRouter.LINE_COMPARATOR);
+        return serving;
+    }
+
+    private static void removeStationFromLines(TrainNetwork network, String stationId) {
+        for (var entry : new ArrayList<>(network.lines().entrySet())) {
+            TrainLine line = entry.getValue();
+            if (line.stations().contains(stationId)) {
+                List<String> next = new ArrayList<>(line.stations());
+                next.remove(stationId);
+                network.lines().put(line.id(), new TrainLine(line.id(), line.name(), line.color(),
+                        next, line.loop(), line.owner(), line.username()));
+            }
+        }
+    }
+
+    private void rebuildTrainNetwork(MapState state) {
+        Map<String, Point3d> stationPositions = activeStationPositions(state);
+        Map<String, String> stationNames = new HashMap<>();
+        for (var entry : state.claims().entrySet()) {
+            Claim claim = entry.getValue();
+            if (!claim.deleted() && STATION_KIND.equals(claim.kind()) && stationPositions.containsKey(entry.getKey())) {
+                stationNames.put(entry.getKey(), claim.name());
+            }
+        }
+
+        // Prune deleted/missing station IDs from every train line.
+        for (var entry : new ArrayList<>(state.train().lines().entrySet())) {
+            TrainLine line = entry.getValue();
+            List<String> valid = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (String stId : line.stations()) {
+                if (stationPositions.containsKey(stId) && seen.add(stId)) valid.add(stId);
+            }
+            if (valid.size() != line.stations().size()) {
+                state.train().lines().put(line.id(), new TrainLine(line.id(), line.name(), line.color(),
+                        valid, line.loop(), line.owner(), line.username()));
+            }
+        }
+
+        // Refresh station POI icons, anchors, and popups.
+        Map<String, MarkerSet> clonedSets = new HashMap<>();
+        for (var entry : state.claims().entrySet()) {
+            Claim claim = entry.getValue();
+            if (claim.deleted() || !STATION_KIND.equals(claim.kind())) continue;
+            if (!stationPositions.containsKey(entry.getKey())) continue;
+            MarkerSet originalSet = state.sets().get(claim.setId());
+            if (originalSet == null) continue;
+            MarkerSet workingSet = clonedSets.computeIfAbsent(claim.setId(), id -> {
+                MarkerSet c = cloneSet(originalSet);
+                state.sets().put(id, c);
+                return c;
+            });
+            Marker marker = workingSet.getMarkers().get(entry.getKey());
+            if (marker instanceof POIMarker poi) {
+                List<TrainLine> serving = linesServingStation(state.train(), entry.getKey());
+                String spec = TrainNetworkRouter.stationIconSpec(serving);
+                int[] size = TrainNetworkRouter.stationIconSize(serving.size());
+                poi.setIcon("api/bm-editor/station-icon/" + spec + ".svg", size[0] / 2, size[1] / 2);
+                poi.setDetail(stationDetail(claim, serving));
+            }
+        }
+
+        // Remove all existing auto-generated track markers across all sets.
+        for (var entry : new ArrayList<>(state.sets().entrySet())) {
+            String setId = entry.getKey();
+            MarkerSet set = entry.getValue();
+            boolean hasTrack = set.getMarkers().keySet().stream().anyMatch(k -> k.startsWith(TRAIN_TRACK_PREFIX));
+            if (!hasTrack) continue;
+            MarkerSet workingSet = clonedSets.computeIfAbsent(setId, id -> {
+                MarkerSet c = cloneSet(set);
+                state.sets().put(id, c);
+                return c;
+            });
+            workingSet.getMarkers().keySet().removeIf(k -> k.startsWith(TRAIN_TRACK_PREFIX));
+        }
+
+        // Route parallel lines and insert generated LineMarkers into the Train set.
+        Map<String, List<Point3d>> polylines = TrainNetworkRouter.buildTrackPolylines(stationPositions, state.train());
+        if (polylines.isEmpty()) return;
+
+        String tSetId = trainSetId();
+        MarkerSet target = clonedSets.get(tSetId);
+        if (target == null) {
+            MarkerSet existing = state.sets().get(tSetId);
+            target = existing == null ? MarkerSet.builder().label(trainSetLabel()).build() : cloneSet(existing);
+            state.sets().put(tSetId, target);
+            clonedSets.put(tSetId, target);
+        }
+
+        int lineWidth = state.train().settings().lineWidth();
+        for (var entry : polylines.entrySet()) {
+            TrainLine line = state.train().lines().get(entry.getKey());
+            if (line == null) continue;
+            List<Point3d> pts = entry.getValue();
+            if (pts.size() < 2) continue;
+            JsonObject trackJson = new JsonObject();
+            trackJson.addProperty("type", "line");
+            trackJson.addProperty("label", line.name());
+            trackJson.addProperty("detail", trainLineDetail(line, stationNames));
+            trackJson.addProperty("lineWidth", lineWidth);
+            trackJson.add("lineColor", rgba(line.color(), 1.0));
+            trackJson.addProperty("depthTest", false);
+            trackJson.addProperty("listed", true);
+            trackJson.addProperty("minDistance", 0.0);
+            trackJson.addProperty("maxDistance", 10000000.0);
+            JsonArray linePts = new JsonArray();
+            for (Point3d pt : pts) {
+                JsonObject pObj = new JsonObject();
+                pObj.addProperty("x", pt.x());
+                pObj.addProperty("y", pt.y());
+                pObj.addProperty("z", pt.z());
+                linePts.add(pObj);
+            }
+            trackJson.add("line", linePts);
+            Marker track = readMarker(trackJson);
+            target.getMarkers().put(TRAIN_TRACK_PREFIX + line.id(), track);
+        }
     }
 
     private static String popupRow(String label, String value) {
@@ -562,11 +1031,11 @@ public class MarkerStorageManager {
         result.addProperty("mapId", mapId);
         result.addProperty("setId", claim.setId());
         result.addProperty("markerId", markerId);
-        result.add("marker", claimJson(set.getMarkers().get(markerId), claim));
+        result.add("marker", claimJson(set.getMarkers().get(markerId), markerId, claim, state));
         return result;
     }
 
-    private static JsonObject claimJson(Marker marker, Claim claim) {
+    private static JsonObject claimJson(Marker marker, String markerId, Claim claim, MapState state) {
         JsonObject json = markerJson(marker);
         JsonObject details = new JsonObject();
         details.addProperty("revision", claim.revision());
@@ -574,6 +1043,16 @@ public class MarkerStorageManager {
         details.addProperty("created", claim.created());
         details.addProperty("color", claim.color());
         details.addProperty("playerOwned", claim.owner() != null);
+        if (claim.kind() != null) {
+            details.addProperty("kind", claim.kind());
+            if (STATION_KIND.equals(claim.kind())) {
+                JsonArray serving = new JsonArray();
+                for (TrainLine line : linesServingStation(state.train(), markerId)) {
+                    serving.add(line.id());
+                }
+                details.add("trainLines", serving);
+            }
+        }
         json.add("claim", details);
         return json;
     }
@@ -594,7 +1073,8 @@ public class MarkerStorageManager {
         MapState cached = cachedMaps.get(mapId);
         if (cached != null) return cached;
         Path file = markersDir.resolve(mapId + ".json");
-        MapState state = new MapState(new LinkedHashMap<>(), new LinkedHashMap<>());
+        MapState state = new MapState(new LinkedHashMap<>(), new LinkedHashMap<>(),
+                TrainNetwork.empty(defaultTrainSettings()));
         if (Files.exists(file)) {
             try {
                 JsonObject root = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
@@ -602,12 +1082,21 @@ public class MarkerStorageManager {
                     if (root.get("format").getAsInt() != 1) throw new IllegalArgumentException("Unknown marker file format.");
                     state.sets().putAll(MarkerGson.INSTANCE.fromJson(root.get("sets"), MARKER_SET_MAP_TYPE));
                     state.claims().putAll(GSON.fromJson(root.get("claims"), CLAIM_MAP_TYPE));
+                    if (root.has("train") && root.get("train").isJsonObject()) {
+                        TrainNetwork loaded = readTrainNetwork(root.getAsJsonObject("train"));
+                        state = new MapState(state.sets(), state.claims(), loaded);
+                    }
+                    boolean hasTrainData = !state.train().lines().isEmpty();
                     for (var entry : state.claims().entrySet()) {
                         Claim claim = entry.getValue();
+                        if (STATION_KIND.equals(claim.kind())) hasTrainData = true;
                         MarkerSet set = state.sets().get(claim.setId());
                         if (!claim.deleted() && set != null && set.getMarkers().get(entry.getKey()) instanceof DetailMarker marker) {
                             marker.setDetail(claimDetail(claim));
                         }
+                    }
+                    if (hasTrainData) {
+                        rebuildTrainNetwork(state);
                     }
                 } else {
                     state.sets().putAll(MarkerGson.INSTANCE.fromJson(root, MARKER_SET_MAP_TYPE));
@@ -620,11 +1109,40 @@ public class MarkerStorageManager {
         return state;
     }
 
+    private TrainNetwork readTrainNetwork(JsonObject obj) {
+        TrainSettings defaults = defaultTrainSettings();
+        TrainSettings settings = defaults;
+        if (obj.has("settings") && obj.get("settings").isJsonObject()) {
+            JsonObject s = obj.getAsJsonObject("settings");
+            double spacing = s.has("lineSpacing") && s.get("lineSpacing").isJsonPrimitive()
+                    ? s.get("lineSpacing").getAsDouble() : defaults.lineSpacing();
+            int width = s.has("lineWidth") && s.get("lineWidth").isJsonPrimitive()
+                    ? s.get("lineWidth").getAsInt() : defaults.lineWidth();
+            String style = s.has("routeStyle") && s.get("routeStyle").isJsonPrimitive()
+                    ? s.get("routeStyle").getAsString() : defaults.routeStyle();
+            settings = TrainSettings.clamped(spacing, width, style);
+        }
+        Map<String, TrainLine> lines = new LinkedHashMap<>();
+        if (obj.has("lines") && obj.get("lines").isJsonObject()) {
+            for (var entry : obj.getAsJsonObject("lines").entrySet()) {
+                if (!entry.getValue().isJsonObject()) continue;
+                TrainLine line = GSON.fromJson(entry.getValue(), TrainLine.class);
+                if (line != null && line.id() != null && line.name() != null && line.color() != null) {
+                    List<String> stations = line.stations() == null ? new ArrayList<>() : new ArrayList<>(line.stations());
+                    lines.put(entry.getKey(), new TrainLine(line.id(), line.name(), line.color(),
+                            stations, line.loop(), line.owner(), line.username()));
+                }
+            }
+        }
+        return new TrainNetwork(lines, settings);
+    }
+
     private void persist(String mapId, MapState state) throws IOException {
         JsonObject root = new JsonObject();
         root.addProperty("format", 1);
         root.add("sets", MarkerGson.INSTANCE.toJsonTree(state.sets(), MARKER_SET_MAP_TYPE));
         root.add("claims", GSON.toJsonTree(state.claims(), CLAIM_MAP_TYPE));
+        root.add("train", GSON.toJsonTree(state.train()));
         writeAtomically(markersDir.resolve(mapId + ".json"), root.toString());
         cachedMaps.put(mapId, state);
     }
@@ -649,9 +1167,18 @@ public class MarkerStorageManager {
         boolean changed = false;
         Map<String, MarkerSet> liveSets = map.getMarkerSets();
         for (var entry : liveSets.entrySet()) {
+            String setId = entry.getKey();
+            MarkerSet storedSet = state.sets().get(setId);
             for (String markerId : new ArrayList<>(entry.getValue().getMarkers().keySet())) {
+                if (markerId.startsWith(TRAIN_TRACK_PREFIX)) {
+                    if (storedSet == null || !storedSet.getMarkers().containsKey(markerId)) {
+                        entry.getValue().getMarkers().remove(markerId);
+                        changed = true;
+                    }
+                    continue;
+                }
                 Claim claim = state.claims().get(markerId);
-                if (claim != null && (claim.deleted() || !claim.setId().equals(entry.getKey()))) {
+                if (claim != null && (claim.deleted() || !claim.setId().equals(setId))) {
                     entry.getValue().getMarkers().remove(markerId);
                     changed = true;
                 }
@@ -668,7 +1195,9 @@ public class MarkerStorageManager {
             }
             for (var marker : stored.getMarkers().entrySet()) {
                 Marker existing = live.getMarkers().get(marker.getKey());
-                if (existing == null || (state.claims().containsKey(marker.getKey()) && !marker.getValue().equals(existing))) {
+                boolean managed = state.claims().containsKey(marker.getKey())
+                        || marker.getKey().startsWith(TRAIN_TRACK_PREFIX);
+                if (existing == null || (managed && !marker.getValue().equals(existing))) {
                     live.getMarkers().put(marker.getKey(), cloneMarker(marker.getValue()));
                     changed = true;
                 }
@@ -681,16 +1210,17 @@ public class MarkerStorageManager {
         return changed;
     }
 
-    private record MapState(Map<String, MarkerSet> sets, Map<String, Claim> claims) {
+    private record MapState(Map<String, MarkerSet> sets, Map<String, Claim> claims, TrainNetwork train) {
         MapState copy() {
-            return new MapState(new LinkedHashMap<>(sets), new LinkedHashMap<>(claims));
+            return new MapState(new LinkedHashMap<>(sets), new LinkedHashMap<>(claims),
+                    train == null ? TrainNetwork.empty(TrainSettings.defaults()) : train.copy());
         }
     }
 
     private record Claim(String setId, UUID owner, String username, long revision, String created, String name,
-                         String color, UUID requestId, boolean deleted) {
+                         String color, UUID requestId, boolean deleted, String kind) {
         Claim asDeleted() {
-            return new Claim(setId, owner, username, revision + 1, created, name, color, requestId, true);
+            return new Claim(setId, owner, username, revision + 1, created, name, color, requestId, true, kind);
         }
     }
 

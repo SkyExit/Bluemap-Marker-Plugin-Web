@@ -6,6 +6,7 @@ Server administrators and whitelisted Minecraft players can click blocks directl
 
 - **Click-to-Place in 3D**: Click any block in the BlueMap 3D map viewer to inspect coordinates and start placing marker points immediately.
 - **Full Marker Type Support**: Create 3D Extrude prisms with custom heights, flat 2D Shape polygons, POI pins with custom icons, and connected Line paths.
+- **Train Stations & Parallel Transit Lines (`3 – Train`)**: Place **Station** POIs, create named colored lines (e.g. `U8`), and automatically connect stations with parallel Stuttgart SSB-style octilinear lines and interchange icons.
 - **Live 3D Preview**: Automatically draws dynamic lines connecting your clicked blocks in real-time with color and opacity controls.
 - **Drag Points**: Move numbered points directly on the map and see the marker update as you drag.
 - **Marker Styling and Details**: Shape and Extrude borders can follow the fill color automatically. Area popups show the footprint in square blocks, and POIs show block coordinates.
@@ -21,7 +22,7 @@ Follow these steps to install the plugin and start creating markers directly on 
 ### Installation
 
 1. Ensure your server is running Paper, Purpur, or Folia 1.21+ with BlueMap 5.x installed.
-2. Place `BlueMapWebMarkers-1.2.2.jar` in your server's `plugins/` directory, replacing the previous BlueMapWebMarkers JAR if installed.
+2. Place `BlueMapWebMarkers-1.3.0.jar` in your server's `plugins/` directory, replacing the previous BlueMapWebMarkers JAR if installed.
 3. Restart your server.
 
 ### Admin Token

@@ -23,6 +23,15 @@ default-sets:
   line:
     id: "2"
     label: "Bases"
+  train:
+    id: "3"
+    label: "Train"
+
+# Default settings for the Train / Subway network
+train:
+  line-spacing: 6.0
+  line-width: 4
+  route-style: "octilinear"
 
 # Protect existing markers from accidental deletion via the web UI
 # Format: "<mapId>:<setId>:<markerId>"

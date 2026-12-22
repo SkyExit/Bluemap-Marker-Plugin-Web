@@ -19,6 +19,7 @@ Say goodbye to awkward in-game commands and guessing coordinates: create **Shape
   - **Shape Markers (2D Polygons)**: Flat area boundaries draped over the terrain.
   - **POI Markers (Icons & Pins)**: Custom icons, anchor offsets, and labels for key landmarks and waypoints.
   - **Line Markers (Polylines)**: Connected waypoints for roads, railway lines, and flight paths.
+  - **Train Stations & Transit Lines (`3 – Train`)**: Place **Station** POIs, create colored lines (e.g. `U8`), and assign lines per station. Shared corridors are automatically routed as parallel Stuttgart SSB-style lines with dynamic interchange station icons.
 - 👁️ **Live Interactive 3D Preview**:
   - Automatically draws dynamic lines connecting your clicked blocks in real-time.
   - Shape and Extrude borders follow the fill color by default and can be set manually.
@@ -41,7 +42,7 @@ Say goodbye to awkward in-game commands and guessing coordinates: create **Shape
 
 ### 1. Installation
 1. Ensure your server is running **Paper / Purpur / Folia 1.21+** with **BlueMap 5.x** installed.
-2. Build `BlueMapWebMarkers-1.2.2.jar` from source or download it from your fork's Releases page.
+2. Build `BlueMapWebMarkers-1.3.0.jar` from source or download it from your fork's Releases page.
 3. Place the JAR in your server's `plugins/` directory, replacing the previous BlueMapWebMarkers JAR if installed.
 4. Restart your server.
 
@@ -66,9 +67,10 @@ You can view or change your token anytime from the console or in-game (requires 
 
 1. As an admin, open `https://your-map-domain.com/admin` and sign in with the console token.
 2. Share `https://your-map-domain.com/users` with players. Add them with the Minecraft server's `/whitelist add <name>` command. The page opens with Minecraft-name sign-in selected. Anyone who knows a whitelisted name can use it to sign in.
-3. Choose **Shape**, **Extrude**, **POI**, or **Line**, pick points on the map, and enter a name. The **Set ID** dropdown defaults to `1 – POI` for points and `2 – Bases` for the other types.
-4. Choose **Create claim**. Multiple overlapping claims are allowed. Each player has a random default color for new claims and can change the color of each claim.
-5. In **My claims**, players can edit or delete their own claims. Admins can manage all claims in **Saved markers** and export the saved markers as JSON.
+3. Choose **Shape**, **Extrude**, **POI**, **Line**, or **Station**, pick points on the map, and enter a name. The **Set ID** dropdown defaults to `1 – POI` for points, `3 – Train` for stations, and `2 – Bases` for the other types.
+4. For **Station** markers, create or toggle train lines (e.g. `U8`) directly in the panel or manage stop order, loops, and parallel spacing in the **Lines** tab.
+5. Choose **Create claim** / **Create station**. Multiple overlapping claims are allowed. Each player has a random default color for new claims and can change the color of each claim.
+6. In **My claims**, players can edit or delete their own claims. Admins can manage all claims in **Saved** and export the saved markers as JSON.
 
 Marker names and other editable marker text are limited to 128 characters. Claim popups show `Name`, `User`, and `Created`. The plugin sets the owner and displays the server time as `04.12.2026 · 14:05`. It refreshes the time each time the claim is saved. The claim ID stays the same when edited. Shape and Extrude popups show the approximate horizontal area in square blocks, and POI popups show whole-block coordinates.
 
@@ -104,6 +106,15 @@ default-sets:
   line:
     id: "2"
     label: "Bases"
+  train:
+    id: "3"
+    label: "Train"
+
+# Default settings for the Train / Subway network
+train:
+  line-spacing: 6.0
+  line-width: 4
+  route-style: "octilinear"
 
 # Protect specific markers from accidental deletion via the web UI
 # Format: "<mapId>:<setId>:<markerId>"
@@ -151,7 +162,7 @@ cd Bluemap-Marker-Plugin-Web
 
 The compiled plugin jar will be generated at:
 ```text
-build/libs/BlueMapWebMarkers-1.2.2.jar
+build/libs/BlueMapWebMarkers-1.3.0.jar
 ```
 
 ---

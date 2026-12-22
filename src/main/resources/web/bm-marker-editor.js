@@ -12,6 +12,11 @@
   const TOKEN_STORAGE_KEY = "bm_editor_admin_token";
   const SESSION_STORAGE_KEY = "bm_editor_player_session";
   const MAX_TEXT_LENGTH = 128;
+  const MAX_LINE_NAME_LENGTH = 32;
+  const SSB_COLOR_PRESETS = [
+    "#e11d48", "#f97316", "#eab308", "#84cc16", "#16a34a",
+    "#06b6d4", "#2563eb", "#7c3aed", "#db2777", "#b5bd00"
+  ];
 
   const url = new URL(window.location.href);
   const usersPage = window.__BM_EDITOR_MODE === "users" || /^\/users(?:\/|$)/.test(url.pathname);
@@ -37,10 +42,10 @@
 
   const state = {
     panelOpen: false,
-    activeTab: "create", // "create" | "saved"
+    activeTab: "create", // "create" | "train" | "saved"
     pickingEnabled: true,
     snapCenter: true,
-    type: "shape", // "shape" | "extrude" | "poi" | "line"
+    type: "shape", // "shape" | "extrude" | "poi" | "line" | "station"
     mapId: "world",
     draftMapId: null,
     setId: "2",
@@ -72,6 +77,24 @@
     minDistance: 0,
     maxDistance: 10000000,
     listed: true,
+    // Station & Train network state
+    stationLines: [],
+    quickLineName: "",
+    quickLineColor: "#b5bd00",
+    editingTrainLineId: null,
+    trainLineName: "",
+    trainLineColor: "#b5bd00",
+    trainLineLoop: false,
+    trainSettingsSpacing: 6,
+    trainSettingsWidth: 4,
+    trainSettingsStyle: "octilinear",
+    train: {
+      lines: [],
+      stations: [],
+      settings: { lineSpacing: 6, lineWidth: 4, routeStyle: "octilinear" },
+      setId: "3",
+      setLabel: "Train"
+    },
     // JSON view mode
     jsonMode: "full", // "full" | "append" | "single"
     editToken: savedToken,
@@ -94,7 +117,8 @@
       poi: { id: "1", label: "SPAWN" },
       shape: { id: "2", label: "Bases" },
       extrude: { id: "2", label: "Bases" },
-      line: { id: "2", label: "Bases" }
+      line: { id: "2", label: "Bases" },
+      train: { id: "3", label: "Train" }
     }
   };
 
@@ -156,22 +180,89 @@
       (key === "world:1:1");
   }
 
+  function compareLineNames(a, b) {
+    const s1 = String(a ?? "");
+    const s2 = String(b ?? "");
+    let i = 0, j = 0;
+    while (i < s1.length && j < s2.length) {
+      const c1 = s1[i], c2 = s2[j];
+      const d1 = c1 >= "0" && c1 <= "9";
+      const d2 = c2 >= "0" && c2 <= "9";
+      if (d1 && d2) {
+        const start1 = i; while (i < s1.length && s1[i] >= "0" && s1[i] <= "9") i++;
+        const start2 = j; while (j < s2.length && s2[j] >= "0" && s2[j] <= "9") j++;
+        let z1 = start1; while (z1 < i - 1 && s1[z1] === "0") z1++;
+        let z2 = start2; while (z2 < j - 1 && s2[z2] === "0") z2++;
+        const len1 = i - z1, len2 = j - z2;
+        if (len1 !== len2) return len1 - len2;
+        for (let k = 0; k < len1; k++) {
+          if (s1[z1 + k] !== s2[z2 + k]) return s1[z1 + k] < s2[z2 + k] ? -1 : 1;
+        }
+        if ((i - start1) !== (j - start2)) return (i - start1) - (j - start2);
+      } else {
+        const lc1 = c1.toLowerCase(), lc2 = c2.toLowerCase();
+        if (lc1 !== lc2) return lc1 < lc2 ? -1 : 1;
+        i++; j++;
+      }
+    }
+    if (s1.length !== s2.length) return s1.length - s2.length;
+    return s1 < s2 ? -1 : s1 > s2 ? 1 : 0;
+  }
+
+  function badgeTextColor(hex) {
+    const clean = String(hex || "").replace("#", "");
+    if (clean.length !== 6) return "#ffffff";
+    const num = parseInt(clean, 16) || 0;
+    const r = (num >> 16) & 255;
+    const g = (num >> 8) & 255;
+    const b = num & 255;
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 155 ? "#111827" : "#ffffff";
+  }
+
+  function renderTrainBadge(line) {
+    const fg = badgeTextColor(line.color);
+    return `<span class="bm-train-badge" style="background:${escapeHtml(line.color)};color:${fg};">${escapeHtml(line.name)}</span>`;
+  }
+
+  function stationIconMeta(lineIds) {
+    const selected = (lineIds || [])
+      .map(id => state.train.lines.find(l => l.id === id))
+      .filter(Boolean)
+      .sort((a, b) => compareLineNames(a.name, b.name));
+    const count = Math.min(8, selected.length);
+    const spec = count === 0
+      ? "none"
+      : selected.slice(0, count).map(l => l.color.replace("#", "").toLowerCase()).join("-");
+    const width = count === 0 ? 24 : count === 1 ? 22 : 16 + count * 10;
+    const height = count === 0 ? 24 : 22;
+    return {
+      icon: `api/bm-editor/station-icon/${spec}.svg`,
+      anchorX: Math.floor(width / 2),
+      anchorY: Math.floor(height / 2)
+    };
+  }
+
   function getSetLabel(setId) {
     const savedSet = state.markersMapId === getActiveMapId() ? state.existingMarkers?.[setId] : null;
     return savedSet?.label
       || Object.values(state.defaultSets).find(set => set.id === setId)?.label
-      || (setId === "1" ? "SPAWN" : setId === "2" ? "Bases" : setId);
+      || (setId === "1" ? "SPAWN" : setId === "2" ? "Bases" : setId === "3" ? "Train" : setId);
   }
 
   function applySmartDefaultsForType(newType, preservePoints = true) {
     state.type = newType;
+    const trainSetId = state.defaultSets.train?.id || "3";
     if (!state.setCustomEdited) {
-      const standard = newType === "poi" ? "1" : "2";
+      const standard = newType === "poi" ? "1" : newType === "station" ? trainSetId : "2";
       state.setId = state.role === "admin" ? state.defaultSets[newType]?.id || standard : standard;
       state.setLabel = getSetLabel(state.setId);
     }
-    if (newType === "poi") {
-      if (state.role === "admin" && !state.editing && (state.label === "Base" || !state.label)) {
+    if (newType === "poi" || newType === "station") {
+      if (newType === "station") {
+        if (!state.editing && (state.label === "Base" || state.label === "SPAWN")) {
+          state.label = "";
+        }
+      } else if (state.role === "admin" && !state.editing && (state.label === "Base" || !state.label)) {
         state.label = "SPAWN";
       }
       if (!preservePoints && state.points.length > 1) {
@@ -189,7 +280,9 @@
     state.setCustomEdited = false;
     state.points = [];
     state.holes = [];
-    state.label = state.role === "guest" ? "" : "Base";
+    state.stationLines = [];
+    state.quickLineName = "";
+    state.label = (state.role === "guest" || type === "station") ? "" : "Base";
     state.detail = "";
     state.lineColorHex = state.defaultColor;
     state.autoLineColor = true;
@@ -241,6 +334,28 @@
     const detail = (state.detail || label).trim();
     const minDistance = Number(state.minDistance) || 0.0;
     const maxDistance = Number(state.maxDistance) || 10000000.0;
+
+    if (state.type === "station") {
+      const pt = state.points[0] || { x: 0, y: 67, z: 0 };
+      const meta = stationIconMeta(state.stationLines);
+      return {
+        classes: [],
+        detail,
+        icon: meta.icon,
+        anchor: { x: meta.anchorX, y: meta.anchorY },
+        minDistance,
+        maxDistance,
+        type: "poi",
+        label,
+        position: {
+          x: roundCoord(pt.x),
+          y: roundCoord(pt.y),
+          z: roundCoord(pt.z)
+        },
+        sorting: 0,
+        listed: !!state.listed
+      };
+    }
 
     if (state.type === "poi") {
       const pt = state.points[0] || { x: 0, y: 67, z: 0 };
@@ -504,7 +619,7 @@
 
   function updatePreviewMarker(count) {
     const previous = previewMarkerSet.markers.get(PREVIEW_MARKER_ID);
-    const minimum = state.type === "poi" ? 1 : 2;
+    const minimum = (state.type === "poi" || state.type === "station") ? 1 : 2;
     if (count < minimum) {
       if (previous) previewMarkerSet.remove(previous);
       return;
@@ -733,6 +848,12 @@
       const data = await editorRequest("status");
       state.mapId = data.defaultMap || state.mapId;
       if (data.defaultSets) state.defaultSets = data.defaultSets;
+      if (data.trainDefaults) {
+        state.train.settings = { ...data.trainDefaults };
+        state.trainSettingsSpacing = data.trainDefaults.lineSpacing;
+        state.trainSettingsWidth = data.trainDefaults.lineWidth;
+        state.trainSettingsStyle = data.trainDefaults.routeStyle;
+      }
       if (data.icons?.length) state.availableIcons = data.icons;
       if (data.protectedMarkers) state.protectedMarkers = data.protectedMarkers;
     } catch (error) {
@@ -752,6 +873,9 @@
       ]);
       if (sequence !== refreshSequence || mapId !== getActiveMapId()) return;
       state.existingMarkers = editorData.sets;
+      if (editorData.train) {
+        applyTrainData(editorData.train, state.activeTab !== "train");
+      }
       state.exportMarkers = exportData;
       state.markersMapId = mapId;
       renderLeftPanel();
@@ -759,6 +883,94 @@
       if (sequence !== refreshSequence) return;
       if (error.status === 401) clearLogin(error.message);
       else showToast(`Could not load claims: ${error.message}`, "error");
+    }
+  }
+
+  function applyTrainData(trainData, syncSettingsInputs = true) {
+    if (!trainData) return;
+    state.train = {
+      lines: Array.isArray(trainData.lines) ? trainData.lines : [],
+      stations: Array.isArray(trainData.stations) ? trainData.stations : [],
+      settings: trainData.settings || { lineSpacing: 6, lineWidth: 4, routeStyle: "octilinear" },
+      setId: trainData.setId || "3",
+      setLabel: trainData.setLabel || "Train"
+    };
+    const validIds = new Set(state.train.lines.map(l => l.id));
+    state.stationLines = state.stationLines.filter(id => validIds.has(id));
+    if (syncSettingsInputs) {
+      state.trainSettingsSpacing = state.train.settings.lineSpacing;
+      state.trainSettingsWidth = state.train.settings.lineWidth;
+      state.trainSettingsStyle = state.train.settings.routeStyle;
+    }
+  }
+
+  async function saveTrainLineRequest(payload) {
+    const mapId = getActiveMapId();
+    state.saving = true;
+    renderLeftPanel();
+    try {
+      const data = await editorRequest("train/line/upsert", {
+        method: "POST",
+        data: { mapId, ...payload }
+      });
+      if (data.train) applyTrainData(data.train, false);
+      await refreshMapMarkers(mapId);
+      return data;
+    } finally {
+      state.saving = false;
+      update3DPreview();
+      renderLeftPanel();
+    }
+  }
+
+  async function deleteTrainLineRequest(lineId) {
+    const mapId = getActiveMapId();
+    state.saving = true;
+    renderLeftPanel();
+    try {
+      const data = await editorRequest("train/line/delete", {
+        method: "POST",
+        data: { mapId, lineId }
+      });
+      if (data.train) applyTrainData(data.train, false);
+      if (state.editingTrainLineId === lineId) {
+        state.editingTrainLineId = null;
+        state.trainLineName = "";
+        state.trainLineLoop = false;
+      }
+      await Promise.all([refreshMapMarkers(mapId), refreshServerData()]);
+      showToast("Deleted train line.");
+    } catch (error) {
+      handleMutationError("Could not delete train line", error);
+    } finally {
+      state.saving = false;
+      update3DPreview();
+      renderLeftPanel();
+    }
+  }
+
+  async function saveTrainSettingsRequest() {
+    const mapId = getActiveMapId();
+    state.saving = true;
+    renderLeftPanel();
+    try {
+      const data = await editorRequest("train/settings", {
+        method: "POST",
+        data: {
+          mapId,
+          lineSpacing: Number(state.trainSettingsSpacing) || 6,
+          lineWidth: Math.round(Number(state.trainSettingsWidth) || 4),
+          routeStyle: state.trainSettingsStyle || "octilinear"
+        }
+      });
+      if (data.train) applyTrainData(data.train, true);
+      await refreshMapMarkers(mapId);
+      showToast("Updated train network style.");
+    } catch (error) {
+      handleMutationError("Could not update train settings", error);
+    } finally {
+      state.saving = false;
+      renderLeftPanel();
     }
   }
 
@@ -791,20 +1003,25 @@
       return;
     }
     if (!state.label.trim()) {
-      showToast("Enter a name for the claim.", "error");
+      showToast(state.type === "station" ? "Enter a name for the station." : "Enter a name for the claim.", "error");
       return;
     }
-    const minPoints = state.type === "poi" ? 1 : state.type === "line" ? 2 : 3;
+    const minPoints = (state.type === "poi" || state.type === "station") ? 1 : state.type === "line" ? 2 : 3;
     if (state.points.length < minPoints) {
       showToast(`Select at least ${minPoints} point${minPoints === 1 ? "" : "s"} on the map.`, "error");
       return;
     }
 
     const marker = buildMarkerObject();
+    const isStation = state.type === "station";
     const payload = {
       mapId, setId: state.setId, marker,
-      color: state.type === "poi" ? state.poiColor : state.type === "line" ? state.lineColorHex : state.fillColorHex
+      color: (state.type === "poi" || isStation) ? state.poiColor : state.type === "line" ? state.lineColorHex : state.fillColorHex
     };
+    if (isStation) {
+      payload.kind = "station";
+      payload.trainLines = [...state.stationLines];
+    }
     if (state.role === "admin" && state.setLabel.trim()) payload.setLabel = state.setLabel.trim();
     if (state.editing) {
       payload.markerId = state.editing.id;
@@ -887,7 +1104,7 @@
       state.shapeMaxY = Math.round(Number(rawBlock.y)) + 20;
     }
 
-    if (state.type === "poi") {
+    if (state.type === "poi" || state.type === "station") {
       state.points = [pt];
     } else {
       state.points.push(pt);
@@ -965,7 +1182,8 @@
       { id: "shape", label: "⬡ Shape" },
       { id: "extrude", label: "⬢ Extrude" },
       { id: "poi", label: "📍 POI" },
-      { id: "line", label: "╱ Line" }
+      { id: "line", label: "╱ Line" },
+      { id: "station", label: "🚇 Station" }
     ];
 
     types.forEach(t => {
@@ -1100,15 +1318,16 @@
 
     const mapId = getActiveMapId();
     const admin = state.role === "admin";
+    const trainSetId = state.defaultSets.train?.id || "3";
     const existingSetEntries = state.markersMapId === mapId ? Object.entries(state.existingMarkers) : [];
-    const setIds = new Set(["1", "2"]);
+    const setIds = new Set(["1", "2", trainSetId]);
     if (admin) {
       existingSetEntries.forEach(([id]) => setIds.add(id));
       Object.values(state.defaultSets).forEach(set => setIds.add(set.id));
     }
     setIds.add(state.setId);
     const setOptionsHtml = Array.from(setIds, id => {
-      const label = id === "1" ? "POI" : id === "2" ? "Bases" : getSetLabel(id);
+      const label = id === "1" ? "POI" : id === "2" ? "Bases" : id === trainSetId ? (state.defaultSets.train?.label || "Train") : getSetLabel(id);
       return `<option value="${escapeHtml(id)}" ${state.setId === id ? "selected" : ""}>
         ${escapeHtml(id)} – ${escapeHtml(label)}</option>`;
     }).join("");
@@ -1126,7 +1345,40 @@
         `).join("");
 
     let typeSpecificHtml = "";
-    if (state.type === "poi" && usesColorPin()) {
+    if (state.type === "station") {
+      const lineTogglesHtml = state.train.lines.length === 0
+        ? `<div class="bm-ed-point-hint">No train lines yet. Create one below (e.g. U8).</div>`
+        : `<div class="bm-train-line-picker">${state.train.lines.map(line => {
+            const active = state.stationLines.includes(line.id);
+            return `<button type="button" class="bm-train-line-toggle ${active ? "active" : ""}" data-toggle-station-line="${escapeHtml(line.id)}" style="--bm-line-color:${escapeHtml(line.color)};">
+              <span class="bm-train-check">${active ? "✓" : ""}</span>
+              ${renderTrainBadge(line)}
+            </button>`;
+          }).join("")}</div>`;
+      const swatchesHtml = SSB_COLOR_PRESETS.map(c =>
+        `<button type="button" class="bm-train-swatch ${state.quickLineColor.toLowerCase() === c ? "active" : ""}" data-quick-color="${c}" style="background:${c};" title="${c}" aria-label="Color ${c}"></button>`
+      ).join("");
+      typeSpecificHtml = `
+        <div class="bm-ed-section">
+          <div class="bm-ed-section-title">
+            <span>Train Lines at this Station</span>
+            <span>${state.stationLines.length} selected</span>
+          </div>
+          ${lineTogglesHtml}
+          <div class="bm-train-quick-add">
+            <div class="bm-ed-field" style="flex:1;">
+              <label for="bm-train-quick-name">Quick-add new line</label>
+              <div class="bm-ed-btn-row">
+                <input id="bm-train-quick-name" type="text" maxlength="${MAX_LINE_NAME_LENGTH}" value="${escapeHtml(state.quickLineName)}" placeholder="e.g. U8">
+                <input id="bm-train-quick-color" type="color" value="${escapeHtml(state.quickLineColor)}" title="Line color">
+                <button type="button" id="bm-train-quick-add-btn" class="bm-ed-btn-secondary" style="flex:0 0 auto;white-space:nowrap;">+ Add</button>
+              </div>
+            </div>
+            <div class="bm-train-swatches">${swatchesHtml}</div>
+          </div>
+        </div>
+      `;
+    } else if (state.type === "poi" && usesColorPin()) {
       typeSpecificHtml = `
         <div class="bm-ed-section">
           <div class="bm-ed-field">
@@ -1241,11 +1493,19 @@
             : mEntries.map(([mId, mObj]) => {
                 const prot = !mObj.claim && isProtectedMarker(mapId, sId, mId);
                 const supported = ["poi", "shape", "extrude", "line"].includes(mObj.type);
+                const isStation = mObj.claim?.kind === "station";
+                const servingBadges = isStation && Array.isArray(mObj.claim?.trainLines) && mObj.claim.trainLines.length
+                  ? `<div class="bm-train-saved-badges">${mObj.claim.trainLines.map(lid => {
+                      const line = state.train.lines.find(l => l.id === lid);
+                      return line ? renderTrainBadge(line) : "";
+                    }).join("")}</div>`
+                  : "";
                 return `
                   <div class="bm-ed-saved-marker">
                     <div>
                       <strong>#${escapeHtml(mId)} ${escapeHtml(mObj.label || mId)}</strong>
-                      <span style="font-size:0.7rem;color:var(--bm-ed-muted);margin-left:0.3rem;">(${escapeHtml(mObj.type || "marker")})</span>
+                      <span style="font-size:0.7rem;color:var(--bm-ed-muted);margin-left:0.3rem;">(${isStation ? "Station" : escapeHtml(mObj.type || "marker")})</span>
+                      ${servingBadges}
                       ${admin && mObj.claim ? `<small>${escapeHtml(mObj.claim.username)}</small>` : ""}
                     </div>
                     <div class="bm-ed-saved-actions">
@@ -1287,10 +1547,13 @@
 
       <div class="bm-ed-tabs">
         <button type="button" class="bm-ed-tab ${state.activeTab === "create" ? "active" : ""}" data-tab="create">
-          ＋ Create / Edit
+          ＋ Create
+        </button>
+        <button type="button" class="bm-ed-tab ${state.activeTab === "train" ? "active" : ""}" data-tab="train">
+          🚇 Lines
         </button>
         <button type="button" class="bm-ed-tab ${state.activeTab === "saved" ? "active" : ""}" data-tab="saved">
-          ${admin ? "Saved markers" : "My claims"}
+          ${admin ? "Saved" : "My claims"}
         </button>
       </div>
 
@@ -1308,12 +1571,13 @@
             <button type="button" class="bm-ed-type-pill ${state.type === "extrude" ? "active" : ""}" data-set-type="extrude">⬢ Extrude</button>
             <button type="button" class="bm-ed-type-pill ${state.type === "poi" ? "active" : ""}" data-set-type="poi">📍 POI</button>
             <button type="button" class="bm-ed-type-pill ${state.type === "line" ? "active" : ""}" data-set-type="line">╱ Line</button>
+            <button type="button" class="bm-ed-type-pill ${state.type === "station" ? "active" : ""}" data-set-type="station">🚇 Station</button>
           </div>
         </div>
 
         <div class="bm-ed-section">
           <div class="bm-ed-section-title">
-            <span>${state.editing ? "Edit marker" : "New marker"}</span>
+            <span>${state.editing ? "Edit marker" : state.type === "station" ? "New station" : "New marker"}</span>
             ${state.editing || (state.draftMapId && state.draftMapId !== mapId)
               ? '<button type="button" id="bm-ed-new-marker" class="bm-popup-mini-btn">New marker</button>' : ""}
           </div>
@@ -1326,8 +1590,8 @@
               <input id="bm-ed-set-label" type="text" maxlength="${MAX_TEXT_LENGTH}" value="${escapeHtml(state.setLabel)}">
             </div>` : ""}
             <div class="bm-ed-field">
-              <label for="bm-ed-marker-label">Name</label>
-              <input id="bm-ed-marker-label" type="text" maxlength="${MAX_TEXT_LENGTH}" value="${escapeHtml(state.label)}" placeholder="e.g. SPAWN or Base" required>
+              <label for="bm-ed-marker-label">${state.type === "station" ? "Station Name" : "Name"}</label>
+              <input id="bm-ed-marker-label" type="text" maxlength="${MAX_TEXT_LENGTH}" value="${escapeHtml(state.label)}" placeholder="${state.type === "station" ? "e.g. Hauptbahnhof" : "e.g. SPAWN or Base"}" required>
             </div>
           ${admin && state.editing && state.editing.revision == null ? `<div class="bm-ed-field">
             <label for="bm-ed-marker-detail">Detail / Popup Description (optional)</label>
@@ -1339,7 +1603,7 @@
           <div class="bm-ed-section-title">
             <span>3. Picked Positions (${state.points.length})</span>
             <span style="color:#4ade80;">${
-              state.type === "poi"
+              (state.type === "poi" || state.type === "station")
                 ? (state.points.length >= 1 ? "✓ Ready" : "Need 1 pt")
                 : state.type === "line"
                 ? (state.points.length >= 2 ? "✓ Line Ready" : `Need ${2 - state.points.length} more`)
@@ -1383,6 +1647,11 @@
         </div>` : ""}
       </div>
 
+      <!-- TRAIN LINES TAB -->
+      <div class="bm-ed-body" ${state.activeTab === "train" ? "" : "hidden"} ${state.saving ? "inert" : ""}>
+        ${renderTrainTabHtml()}
+      </div>
+
       <!-- SAVED MARKERS TAB -->
       <div class="bm-ed-body" ${state.activeTab === "saved" ? "" : "hidden"}>
         <div class="bm-ed-btn-row">
@@ -1394,12 +1663,111 @@
       <div class="bm-ed-footer" ${state.activeTab !== "create" ? "hidden" : ""}>
         <button type="button" id="bm-editor-submit-btn" class="bm-ed-submit-main" ${state.saving ? "disabled" : ""}>
           <span>✓</span>
-          <span>${state.editing ? "Save changes" : "Create claim"}</span>
+          <span>${state.editing ? "Save changes" : state.type === "station" ? "Create station" : "Create claim"}</span>
         </button>
       </div>
     `;
 
     bindLeftPanelEvents(panel);
+  }
+
+  function renderTrainTabHtml() {
+    const swatchesHtml = SSB_COLOR_PRESETS.map(c =>
+      `<button type="button" class="bm-train-swatch ${state.trainLineColor.toLowerCase() === c ? "active" : ""}" data-line-swatch="${c}" style="background:${c};" title="${c}" aria-label="Color ${c}"></button>`
+    ).join("");
+
+    const linesHtml = state.train.lines.length === 0
+      ? `<div class="bm-ed-point-hint" style="text-align:center;padding:0.6rem 0;">No train lines created yet. Add one above (e.g. U8), then place Station markers.</div>`
+      : state.train.lines.map(line => {
+          const stopIds = Array.isArray(line.stations) ? line.stations : [];
+          const stopsHtml = stopIds.length === 0
+            ? `<div class="bm-ed-point-hint">No stations assigned yet.</div>`
+            : `<div class="bm-train-stop-list">${stopIds.map((stId, idx) => {
+                const st = state.train.stations.find(s => s.id === stId);
+                const stName = st?.name || stId;
+                return `<div class="bm-train-stop-row">
+                  <span class="bm-train-stop-idx">${idx + 1}</span>
+                  <span class="bm-train-stop-name">${escapeHtml(stName)}</span>
+                  <div class="bm-ed-saved-actions">
+                    <button type="button" class="bm-popup-mini-btn" data-train-fly="${escapeHtml(stId)}" title="Fly to station">🎯</button>
+                    <button type="button" class="bm-popup-mini-btn" data-line-move-up="${escapeHtml(line.id)}" data-stop-idx="${idx}" ${idx === 0 ? "disabled" : ""} title="Move up">▲</button>
+                    <button type="button" class="bm-popup-mini-btn" data-line-move-dn="${escapeHtml(line.id)}" data-stop-idx="${idx}" ${idx === stopIds.length - 1 ? "disabled" : ""} title="Move down">▼</button>
+                  </div>
+                </div>`;
+              }).join("")}</div>`;
+          return `
+            <div class="bm-train-line-card">
+              <div class="bm-train-line-head">
+                <div class="bm-train-line-meta">
+                  ${renderTrainBadge(line)}
+                  <span>${stopIds.length} stop${stopIds.length === 1 ? "" : "s"}${line.loop ? " · ↺ Loop" : ""}</span>
+                </div>
+                <div class="bm-ed-saved-actions">
+                  ${stopIds.length >= 3 ? `<button type="button" class="bm-popup-mini-btn" data-line-autosort="${escapeHtml(line.id)}" title="Auto-sort stations for shortest path">↻</button>` : ""}
+                  <button type="button" class="bm-popup-mini-btn" data-line-edit="${escapeHtml(line.id)}" title="Edit line">✎</button>
+                  ${line.canDelete ? `<button type="button" class="bm-popup-mini-btn" data-line-del="${escapeHtml(line.id)}" title="Delete line">🗑</button>` : ""}
+                </div>
+              </div>
+              ${stopsHtml}
+            </div>
+          `;
+        }).join("");
+
+    return `
+      <div class="bm-ed-section">
+        <div class="bm-ed-section-title">
+          <span>${state.editingTrainLineId ? "Edit Train Line" : "Create Train Line"}</span>
+          ${state.editingTrainLineId ? `<button type="button" id="bm-train-line-cancel" class="bm-popup-mini-btn">Cancel</button>` : ""}
+        </div>
+        <div class="bm-ed-field">
+          <label for="bm-train-line-name">Line Name</label>
+          <div class="bm-ed-btn-row">
+            <input id="bm-train-line-name" type="text" maxlength="${MAX_LINE_NAME_LENGTH}" value="${escapeHtml(state.trainLineName)}" placeholder="e.g. U8, S1">
+            <input id="bm-train-line-color" type="color" value="${escapeHtml(state.trainLineColor)}" title="Line color">
+          </div>
+        </div>
+        <div class="bm-train-swatches">${swatchesHtml}</div>
+        <label class="bm-ed-checkbox-label">
+          <input id="bm-train-line-loop" type="checkbox" ${state.trainLineLoop ? "checked" : ""}>
+          <span>Loop / Ring line (connect last stop to first)</span>
+        </label>
+        <div class="bm-ed-btn-row">
+          <button type="button" id="bm-train-line-save" class="bm-ed-btn-secondary">
+            ${state.editingTrainLineId ? "Save line" : "＋ Create line"}
+          </button>
+        </div>
+      </div>
+
+      <div class="bm-ed-section">
+        <div class="bm-ed-section-title">
+          <span>All Lines (${state.train.lines.length})</span>
+          <button type="button" id="bm-train-refresh" class="bm-popup-mini-btn" title="Refresh">↻</button>
+        </div>
+        ${linesHtml}
+      </div>
+
+      <div class="bm-ed-section">
+        <div class="bm-ed-section-title"><span>Network Style</span></div>
+        <div class="bm-ed-field">
+          <label for="bm-train-route-style">Route Style</label>
+          <select id="bm-train-route-style">
+            <option value="octilinear" ${state.trainSettingsStyle === "octilinear" ? "selected" : ""}>45° / 90° SSB Grid</option>
+            <option value="direct" ${state.trainSettingsStyle === "direct" ? "selected" : ""}>Direct lines</option>
+          </select>
+        </div>
+        <div class="bm-ed-grid-2">
+          <div class="bm-ed-field">
+            <label for="bm-train-spacing">Parallel Spacing (blocks)</label>
+            <input id="bm-train-spacing" type="number" min="1" max="50" step="0.5" value="${state.trainSettingsSpacing}">
+          </div>
+          <div class="bm-ed-field">
+            <label for="bm-train-width">Line Width (px)</label>
+            <input id="bm-train-width" type="number" min="1" max="12" step="1" value="${state.trainSettingsWidth}">
+          </div>
+        </div>
+        <button type="button" id="bm-train-settings-save" class="bm-ed-btn-secondary">Apply style</button>
+      </div>
+    `;
   }
 
   function updateJsonPreviewBox() {
@@ -1426,9 +1794,181 @@
         state.activeTab = btn.dataset.tab;
         update3DPreview();
         renderLeftPanel();
-        if (state.activeTab === "saved") refreshServerData();
+        if (state.activeTab === "saved" || state.activeTab === "train") refreshServerData();
       });
     });
+
+    // Station line toggles & quick-add line
+    panel.querySelectorAll("[data-toggle-station-line]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const lineId = btn.dataset.toggleStationLine;
+        if (state.stationLines.includes(lineId)) {
+          state.stationLines = state.stationLines.filter(id => id !== lineId);
+        } else {
+          state.stationLines = [...state.stationLines, lineId];
+        }
+        update3DPreview();
+        renderLeftPanel();
+      });
+    });
+    panel.querySelector("#bm-train-quick-name")?.addEventListener("input", e => {
+      state.quickLineName = e.target.value;
+    });
+    panel.querySelector("#bm-train-quick-color")?.addEventListener("input", e => {
+      state.quickLineColor = e.target.value;
+    });
+    panel.querySelectorAll("[data-quick-color]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.quickLineColor = btn.dataset.quickColor;
+        renderLeftPanel();
+      });
+    });
+    panel.querySelector("#bm-train-quick-add-btn")?.addEventListener("click", async () => {
+      const name = state.quickLineName.trim();
+      if (!name) {
+        showToast("Enter a line name (e.g. U8).", "error");
+        return;
+      }
+      try {
+        const data = await saveTrainLineRequest({ name, color: state.quickLineColor, loop: false });
+        if (data.lineId && !state.stationLines.includes(data.lineId)) {
+          state.stationLines = [...state.stationLines, data.lineId];
+        }
+        state.quickLineName = "";
+        showToast(`Created line ${name}.`);
+        update3DPreview();
+        renderLeftPanel();
+      } catch (error) {
+        handleMutationError("Could not create train line", error);
+      }
+    });
+
+    // Train Lines tab controls
+    panel.querySelector("#bm-train-line-name")?.addEventListener("input", e => {
+      state.trainLineName = e.target.value;
+    });
+    panel.querySelector("#bm-train-line-color")?.addEventListener("input", e => {
+      state.trainLineColor = e.target.value;
+    });
+    panel.querySelectorAll("[data-line-swatch]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.trainLineColor = btn.dataset.lineSwatch;
+        renderLeftPanel();
+      });
+    });
+    panel.querySelector("#bm-train-line-loop")?.addEventListener("change", e => {
+      state.trainLineLoop = e.target.checked;
+    });
+    panel.querySelector("#bm-train-line-cancel")?.addEventListener("click", () => {
+      state.editingTrainLineId = null;
+      state.trainLineName = "";
+      state.trainLineLoop = false;
+      renderLeftPanel();
+    });
+    panel.querySelector("#bm-train-line-save")?.addEventListener("click", async () => {
+      const name = state.trainLineName.trim();
+      if (!name) {
+        showToast("Enter a train line name.", "error");
+        return;
+      }
+      try {
+        await saveTrainLineRequest({
+          lineId: state.editingTrainLineId || undefined,
+          name,
+          color: state.trainLineColor,
+          loop: state.trainLineLoop
+        });
+        showToast(state.editingTrainLineId ? `Updated line ${name}.` : `Created line ${name}.`);
+        state.editingTrainLineId = null;
+        state.trainLineName = "";
+        state.trainLineLoop = false;
+        renderLeftPanel();
+      } catch (error) {
+        handleMutationError("Could not save train line", error);
+      }
+    });
+    panel.querySelector("#bm-train-refresh")?.addEventListener("click", refreshServerData);
+    panel.querySelectorAll("[data-line-edit]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const line = state.train.lines.find(l => l.id === btn.dataset.lineEdit);
+        if (!line) return;
+        state.editingTrainLineId = line.id;
+        state.trainLineName = line.name;
+        state.trainLineColor = line.color;
+        state.trainLineLoop = !!line.loop;
+        renderLeftPanel();
+      });
+    });
+    panel.querySelectorAll("[data-line-del]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        deleteTrainLineRequest(btn.dataset.lineDel);
+      });
+    });
+    panel.querySelectorAll("[data-line-autosort]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const line = state.train.lines.find(l => l.id === btn.dataset.lineAutosort);
+        if (!line) return;
+        try {
+          await saveTrainLineRequest({
+            lineId: line.id,
+            name: line.name,
+            color: line.color,
+            loop: line.loop,
+            stations: line.stations,
+            autoOrder: true
+          });
+          showToast(`Auto-sorted stops for ${line.name}.`);
+        } catch (error) {
+          handleMutationError("Could not auto-sort line", error);
+        }
+      });
+    });
+    const reorderLineStop = async (lineId, idx, dir) => {
+      const line = state.train.lines.find(l => l.id === lineId);
+      if (!line || !Array.isArray(line.stations)) return;
+      const nextIdx = idx + dir;
+      if (nextIdx < 0 || nextIdx >= line.stations.length) return;
+      const nextStations = [...line.stations];
+      const tmp = nextStations[idx];
+      nextStations[idx] = nextStations[nextIdx];
+      nextStations[nextIdx] = tmp;
+      try {
+        await saveTrainLineRequest({
+          lineId: line.id,
+          name: line.name,
+          color: line.color,
+          loop: line.loop,
+          stations: nextStations
+        });
+      } catch (error) {
+        handleMutationError("Could not reorder stop", error);
+      }
+    };
+    panel.querySelectorAll("[data-line-move-up]").forEach(btn => {
+      btn.addEventListener("click", () => reorderLineStop(btn.dataset.lineMoveUp, Number(btn.dataset.stopIdx), -1));
+    });
+    panel.querySelectorAll("[data-line-move-dn]").forEach(btn => {
+      btn.addEventListener("click", () => reorderLineStop(btn.dataset.lineMoveDn, Number(btn.dataset.stopIdx), 1));
+    });
+    panel.querySelectorAll("[data-train-fly]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const st = state.train.stations.find(s => s.id === btn.dataset.trainFly);
+        if (st && window.bluemap?.mapViewer?.controlsManager) {
+          window.bluemap.mapViewer.controlsManager.position.set(st.x || 0, st.y || 67, st.z || 0);
+          window.bluemap.mapViewer.redraw();
+        }
+      });
+    });
+    panel.querySelector("#bm-train-route-style")?.addEventListener("change", e => {
+      state.trainSettingsStyle = e.target.value;
+    });
+    panel.querySelector("#bm-train-spacing")?.addEventListener("input", e => {
+      state.trainSettingsSpacing = e.target.value;
+    });
+    panel.querySelector("#bm-train-width")?.addEventListener("input", e => {
+      state.trainSettingsWidth = e.target.value;
+    });
+    panel.querySelector("#bm-train-settings-save")?.addEventListener("click", saveTrainSettingsRequest);
 
     // Type switcher
     panel.querySelectorAll("[data-set-type]").forEach(btn => {
@@ -1677,7 +2217,9 @@
         state.editing = { id: mId, setId: sId, revision: mObj.claim?.revision, playerOwned: mObj.claim?.playerOwned };
         state.draftMapId = state.markersMapId;
         state.pendingCreate = null;
-        state.type = mObj.type || "shape";
+        state.type = mObj.claim?.kind === "station" ? "station" : (mObj.type || "shape");
+        state.stationLines = mObj.claim?.kind === "station" && Array.isArray(mObj.claim.trainLines)
+          ? [...mObj.claim.trainLines] : [];
         state.label = mObj.label || mId;
         state.detail = mObj.claim ? "" : mObj.detail || "";
         state.poiColor = mObj.claim?.color || state.defaultColor;
