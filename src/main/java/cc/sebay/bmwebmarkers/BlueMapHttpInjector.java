@@ -163,6 +163,14 @@ public class BlueMapHttpInjector {
         access.clearSessions();
     }
 
+    EditorAccess.Login issueInGameSession(UUID playerId, String username, boolean admin) throws IOException {
+        return access.issueInGameSession(playerId, username, admin);
+    }
+
+    void pruneExpiredSessions() {
+        access.pruneExpiredSessions();
+    }
+
     private String buildEditorHtml(Path webRoot, String mode) throws IOException {
         Path indexPath = webRoot.resolve("index.html");
         String html = Files.readString(indexPath, StandardCharsets.UTF_8);
@@ -228,6 +236,9 @@ public class BlueMapHttpInjector {
         try {
             if ("GET".equals(method)) {
                 if (path.equals("status")) return handleStatus(api);
+                if (path.equals("public/train")) {
+                    return success(storageManager.getPublicTrainData(api, requestMap(req)));
+                }
                 if (path.equals("session")) return success(identity(access.authenticate(req)));
                 var pin = POI_ICON_PATTERN.matcher(path);
                 if (pin.matches()) return handlePoiIcon(pin.group(1));
@@ -324,6 +335,25 @@ public class BlueMapHttpInjector {
         JsonArray icons = new JsonArray();
         discoverIcons(api.getWebApp().getWebRoot()).forEach(icons::add);
         res.add("icons", icons);
+
+        JsonObject integration = new JsonObject();
+        integration.addProperty("plugin", "bluemap-web-markers");
+        integration.addProperty("apiVersion", 1);
+        integration.addProperty("maxRegionArea", storageManager.getMaxRegionArea());
+        boolean channelAuth = plugin.isClientChannelAuthEnabled();
+        JsonArray authModes = new JsonArray();
+        authModes.add("token");
+        authModes.add("whitelist");
+        if (channelAuth) authModes.add("channel-auth");
+        integration.add("authModes", authModes);
+        JsonArray capabilities = new JsonArray();
+        capabilities.add("public-train");
+        if (channelAuth) capabilities.add("channel-auth");
+        capabilities.add("poi");
+        capabilities.add("area");
+        capabilities.add("train-station");
+        integration.add("capabilities", capabilities);
+        res.add("integration", integration);
         return success(res);
     }
 

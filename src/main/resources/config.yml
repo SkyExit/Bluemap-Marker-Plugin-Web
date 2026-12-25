@@ -40,3 +40,8 @@ protected-markers:
 
 # Shared admin token. Leave empty to generate a token on startup.
 edit-token: ""
+
+# Client-mod integration (e.g., Sky's Map Exposer)
+integration:
+  client-channel-auth: true
+  allow-online-players: true

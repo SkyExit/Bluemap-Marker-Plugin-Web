@@ -15,8 +15,11 @@ public class BlueMapWebMarkersPlugin extends JavaPlugin {
 
     private MarkerStorageManager storageManager;
     private BlueMapHttpInjector httpInjector;
+    private ClientAuthChannel clientAuthChannel;
     private ScheduledExecutorService syncScheduler;
     private volatile String adminToken = "";
+    private volatile boolean clientChannelAuthEnabled = true;
+    private volatile boolean allowOnlinePlayersEnabled = true;
 
     private final Consumer<BlueMapAPI> onBlueMapEnable = api -> {
         getLogger().info("BlueMap API enabled — attaching BlueMapWebMarkers web editor & syncing markers...");
@@ -43,9 +46,12 @@ public class BlueMapWebMarkersPlugin extends JavaPlugin {
     public void onEnable() {
         saveDefaultConfig();
         ensureAdminToken();
+        reloadIntegrationConfig();
 
         this.storageManager = new MarkerStorageManager(this);
         this.httpInjector = new BlueMapHttpInjector(this, this.storageManager);
+        this.clientAuthChannel = new ClientAuthChannel(this);
+        this.clientAuthChannel.register();
         this.syncScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "BlueMapWebMarkers-Sync");
             t.setDaemon(true);
@@ -64,6 +70,9 @@ public class BlueMapWebMarkersPlugin extends JavaPlugin {
 
         // Periodic lightweight sync so even if /bmarker reload is executed in-game, web markers stay intact
         this.syncScheduler.scheduleWithFixedDelay(() -> {
+            if (httpInjector != null) {
+                httpInjector.pruneExpiredSessions();
+            }
             BlueMapAPI.getInstance().ifPresent(api -> {
                 try {
                     storageManager.syncWithBlueMap(api);
@@ -84,8 +93,30 @@ public class BlueMapWebMarkersPlugin extends JavaPlugin {
         if (this.syncScheduler != null) {
             this.syncScheduler.shutdownNow();
         }
+        if (this.clientAuthChannel != null) {
+            this.clientAuthChannel.unregister();
+        }
         if (this.httpInjector != null) {
             this.httpInjector.clearSessions();
+        }
+    }
+
+    public void reloadIntegrationConfig() {
+        clientChannelAuthEnabled = getConfig().getBoolean("integration.client-channel-auth", true);
+        allowOnlinePlayersEnabled = getConfig().getBoolean("integration.allow-online-players", true);
+    }
+
+    public boolean isClientChannelAuthEnabled() {
+        return clientChannelAuthEnabled;
+    }
+
+    public boolean isAllowOnlinePlayersEnabled() {
+        return allowOnlinePlayersEnabled;
+    }
+
+    public void refreshOnlinePlayerAuthSessions() {
+        if (this.clientAuthChannel != null) {
+            this.clientAuthChannel.sendToOnlinePlayers();
         }
     }
 

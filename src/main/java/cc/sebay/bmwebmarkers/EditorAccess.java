@@ -63,6 +63,15 @@ final class EditorAccess {
         }
 
         Identity identity = session.identity();
+        if (session.inGame()) {
+            if (!plugin.isClientChannelAuthEnabled()) {
+                sessions.remove(key);
+                throw unauthorized();
+            }
+            if (plugin.isAllowOnlinePlayersEnabled() || identity.admin()) {
+                return identity;
+            }
+        }
         Player player = findWhitelisted(entry -> identity.playerId().equals(entry.getUniqueId()));
         if (player == null) {
             sessions.remove(key);
@@ -82,15 +91,39 @@ final class EditorAccess {
                     "This Minecraft username is not on the server whitelist.");
         }
         Identity identity = new Identity(false, player.id(), player.name(), colorFor(player.id()));
+        return createSession(identity, false);
+    }
+
+    Login issueInGameSession(UUID playerId, String username, boolean admin) throws IOException {
+        if (playerId == null) {
+            throw new IllegalArgumentException("A player UUID is required.");
+        }
+        String trimmed = username == null ? "" : username.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("A Minecraft username is required.");
+        }
+        Identity identity = new Identity(admin, playerId, trimmed, colorFor(playerId));
+        return createSession(identity, true);
+    }
+
+    private Login createSession(Identity identity, boolean inGame) {
         Instant now = Instant.now();
-        sessions.values().removeIf(session -> !session.expiresAt().isAfter(now));
+        pruneExpiredSessions(now);
         byte[] bytes = new byte[32];
         String key;
         do {
             random.nextBytes(bytes);
             key = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-        } while (sessions.putIfAbsent(key, new Session(identity, now.plus(SESSION_DURATION))) != null);
+        } while (sessions.putIfAbsent(key, new Session(identity, now.plus(SESSION_DURATION), inGame)) != null);
         return new Login(key, identity);
+    }
+
+    void pruneExpiredSessions() {
+        pruneExpiredSessions(Instant.now());
+    }
+
+    private void pruneExpiredSessions(Instant now) {
+        sessions.values().removeIf(session -> !session.expiresAt().isAfter(now));
     }
 
     void logout(HttpRequest request) {
@@ -171,6 +204,6 @@ final class EditorAccess {
 
     record Identity(boolean admin, UUID playerId, String username, String defaultColor) {}
     record Login(String session, Identity identity) {}
-    private record Session(Identity identity, Instant expiresAt) {}
+    private record Session(Identity identity, Instant expiresAt, boolean inGame) {}
     private record Player(UUID id, String name) {}
 }

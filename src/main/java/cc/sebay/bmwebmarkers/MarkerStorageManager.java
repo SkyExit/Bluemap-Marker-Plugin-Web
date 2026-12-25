@@ -117,6 +117,10 @@ public class MarkerStorageManager {
         return TrainSettings.clamped(spacing, width, style);
     }
 
+    public long getMaxRegionArea() {
+        return maxRegionArea;
+    }
+
     public boolean isProtected(String mapId, String setId, String markerId) {
         return protectedMarkers.contains((mapId + ":" + setId + ":" + markerId).toLowerCase(Locale.ROOT));
     }
@@ -187,6 +191,72 @@ public class MarkerStorageManager {
         requireMap(api, mapId);
         MapState state = loadState(mapId);
         return buildTrainDataJson(state, actor);
+    }
+
+    synchronized JsonObject getPublicTrainData(BlueMapAPI api, String mapId) throws IOException {
+        requireMap(api, mapId);
+        MapState state = loadState(mapId);
+
+        JsonObject trainJson = new JsonObject();
+        trainJson.addProperty("mapId", mapId);
+        trainJson.addProperty("setId", trainSetId());
+        trainJson.addProperty("setLabel", trainSetLabel());
+
+        TrainSettings settings = state.train().settings();
+        JsonObject settingsJson = new JsonObject();
+        settingsJson.addProperty("lineSpacing", settings.lineSpacing());
+        settingsJson.addProperty("lineWidth", settings.lineWidth());
+        settingsJson.addProperty("routeStyle", settings.routeStyle());
+        trainJson.add("settings", settingsJson);
+
+        Map<String, Point3d> stationPositions = activeStationPositions(state);
+        List<TrainLine> sortedLines = new ArrayList<>(state.train().lines().values());
+        sortedLines.sort(TrainNetworkRouter.LINE_COMPARATOR);
+
+        JsonArray linesArr = new JsonArray();
+        for (TrainLine line : sortedLines) {
+            JsonObject obj = new JsonObject();
+            obj.addProperty("id", line.id());
+            obj.addProperty("name", line.name());
+            obj.addProperty("color", line.color());
+            obj.addProperty("loop", line.loop());
+            JsonArray stationsArr = new JsonArray();
+            for (String stId : line.stations()) {
+                if (stationPositions.containsKey(stId)) stationsArr.add(stId);
+            }
+            obj.add("stations", stationsArr);
+            linesArr.add(obj);
+        }
+        trainJson.add("lines", linesArr);
+
+        JsonArray stationsArr = new JsonArray();
+        List<Map.Entry<String, Claim>> activeStations = new ArrayList<>();
+        for (var entry : state.claims().entrySet()) {
+            Claim claim = entry.getValue();
+            if (!claim.deleted() && STATION_KIND.equals(claim.kind()) && stationPositions.containsKey(entry.getKey())) {
+                activeStations.add(entry);
+            }
+        }
+        activeStations.sort(Comparator.comparing(e -> e.getValue().name(), String.CASE_INSENSITIVE_ORDER));
+        for (var entry : activeStations) {
+            String stId = entry.getKey();
+            Claim claim = entry.getValue();
+            Point3d pos = stationPositions.get(stId);
+            JsonObject stObj = new JsonObject();
+            stObj.addProperty("id", stId);
+            stObj.addProperty("name", claim.name());
+            stObj.addProperty("x", pos.x());
+            stObj.addProperty("y", pos.y());
+            stObj.addProperty("z", pos.z());
+            JsonArray serving = new JsonArray();
+            for (TrainLine line : linesServingStation(state.train(), stId)) {
+                serving.add(line.id());
+            }
+            stObj.add("lines", serving);
+            stationsArr.add(stObj);
+        }
+        trainJson.add("stations", stationsArr);
+        return trainJson;
     }
 
     private JsonObject buildTrainDataJson(MapState state, EditorAccess.Identity actor) {

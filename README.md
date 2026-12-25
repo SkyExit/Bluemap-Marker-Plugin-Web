@@ -42,7 +42,7 @@ Say goodbye to awkward in-game commands and guessing coordinates: create **Shape
 
 ### 1. Installation
 1. Ensure your server is running **Paper / Purpur / Folia 1.21+** with **BlueMap 5.x** installed.
-2. Build `BlueMapWebMarkers-1.3.0.jar` from source or download it from your fork's Releases page.
+2. Build `BlueMapWebMarkers-1.4.0.jar` from source or download it from your fork's Releases page.
 3. Place the JAR in your server's `plugins/` directory, replacing the previous BlueMapWebMarkers JAR if installed.
 4. Restart your server.
 
@@ -123,6 +123,11 @@ protected-markers:
 
 # Admin edit token (auto-generated on startup, or set your own)
 edit-token: "bm-jtbPsbPYJS"
+
+# Client-mod integration (e.g., Sky's Map Exposer)
+integration:
+  client-channel-auth: true
+  allow-online-players: true
 ```
 
 ---
@@ -138,6 +143,37 @@ edit-token: "bm-jtbPsbPYJS"
 | `/bmmweb status` | Display registered maps and active markers | `bmwebmarkers.admin` |
 
 *Aliases: `/bmwebmarkers`, `/bmwm`, `/bmwebeditor`, `/bmmweb`*
+
+| Permission | Description | Default |
+| :--- | :--- | :--- |
+| `bmwebmarkers.admin` | Manage BlueMapWebMarkers and edit all markers | `op` |
+| `bmwebmarkers.publish` | Publish markers via client-mod channel authentication (`bmwebmarkers:auth`) | `true` |
+
+---
+
+## 🔌 Sky's Map Exposer / Client-Mod Integration
+
+BlueMapWebMarkers exposes backward-compatible endpoints and a Folia-safe plugin messaging channel for client mods such as **Sky's Map Exposer** (`integrations` branch):
+
+- **`GET /api/bm-editor/status`** includes an `integration` metadata object:
+  - `plugin`: `"bluemap-web-markers"`
+  - `apiVersion`: `1`
+  - `maxRegionArea`: configured `max-region-area` limit
+  - `authModes`: `["token", "whitelist", "channel-auth"]` (includes `"channel-auth"` when `integration.client-channel-auth` is enabled)
+  - `capabilities`: `["public-train", "channel-auth", "poi", "area", "train-station"]` (includes `"channel-auth"` when enabled)
+- **`GET /api/bm-editor/public/train?map=<mapId>`** is an unauthenticated read-only endpoint returning `ok`, `mapId`, `setId`, `setLabel`, `settings`, `lines` (`id`, `name`, `color`, `loop`, `stations`), and `stations` (`id`, `name`, `x`, `y`, `z`, `lines`) without owner UUIDs or usernames, served with `Cache-Control: no-store`.
+- **Plugin Messaging Channel `bmwebmarkers:auth`**:
+  - On player join (delayed by 40 ticks / ~2s via Paper/Folia `EntityScheduler`) and after `/bmmweb reload`, eligible players (`bmwebmarkers.publish` or `bmwebmarkers.admin`) receive a Minecraft `FriendlyByteBuf` UTF-8 JSON string (VarInt length + UTF-8 bytes) containing:
+    ```json
+    {
+      "token": "<sessionToken>",
+      "username": "<playerName>",
+      "defaultColor": "#rrggbb",
+      "admin": false
+    }
+    ```
+  - Issued tokens are 12-hour Bearer sessions using the player's color from `player-colors.json`. With `integration.allow-online-players: true`, they work even if the player is not on the server whitelist. Players with `bmwebmarkers.admin` receive `admin: true`.
+  - `/bmmweb reload` clears all active sessions (including in-game sessions) and dispatches fresh tokens to eligible online players.
 
 ---
 
@@ -162,7 +198,7 @@ cd Bluemap-Marker-Plugin-Web
 
 The compiled plugin jar will be generated at:
 ```text
-build/libs/BlueMapWebMarkers-1.3.0.jar
+build/libs/BlueMapWebMarkers-1.4.0.jar
 ```
 
 ---
